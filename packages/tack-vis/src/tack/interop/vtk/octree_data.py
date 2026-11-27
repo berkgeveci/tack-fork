@@ -315,7 +315,14 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
     work's tools (``tack_march``, ``tack_composite``), by default ``TACK_AMR_VOLUME``.
 
     The volume property's opacity unit distance is counted in the octree's finest
-    cells (VTK's default, 1, is one). While the camera moves (the window's desired
+    cells (VTK's default, 1, is one).
+
+    ``second_array`` (a field name, or None) adds a second field to the same march,
+    classified by ``second_functions`` (a ``vtkColorTransferFunction`` and a
+    ``vtkPiecewiseFunction``) and blended with the first by their opacities at
+    each sample: two volumes that overlap, drawn as one (the Deep Water Impact
+    tools' ``two_fields.TwoFields``, found beside ``amr_volume`` or at
+    ``TACK_TWO_FIELDS``). While the camera moves (the window's desired
     update rate at least 1) the picture is half the size, with longer steps."""
     import time
 
@@ -342,6 +349,10 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
             self.interactive_steps = 400
             self.interactive_scale = 0.5
             self.table_size = 256
+            #: A second field drawn in the same march, and its transfer functions.
+            self.second_array = None
+            self.second_functions = None
+            self._second = (None, None)
             #: The last frame's parts, in ms.
             self.timings = {}
 
@@ -353,13 +364,32 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
             name = self.GetArrayName() or (fields[0] if fields else None)
             if name not in fields:
                 return None
-            key = (id(data.dataset), name)
+            second = self.second_array if self.second_array in fields else None
+            if second == name:
+                second = None
+            key = (id(data.dataset), name, second)
             if self._made != key:
-                self.tack = octree_volume.OctreeRenderer(data.dataset, name, amr_volume,
-                                                         **options)
+                if second is None:
+                    self.tack = octree_volume.OctreeRenderer(data.dataset, name, amr_volume,
+                                                             **options)
+                else:
+                    self.tack = _two_fields()(data.dataset, name, second, amr_volume,
+                                              macrocells=options["macrocells"])
                 self._made = key
                 self._table = (None, None, None, None)
+                self._second = (None, None)
             return self.tack
+
+        def _second_table(self):
+            """The second field's ``(table, lo, hi)``, from ``second_functions``."""
+            color, opacity = self.second_functions
+            key = (color.GetMTime(), opacity.GetMTime(), self.table_size, self._made)
+            if self._second[0] != key:
+                lo = min(color.GetRange()[0], opacity.GetRange()[0])
+                hi = max(color.GetRange()[1], opacity.GetRange()[1])
+                table = self.tack.table(color, opacity, lo, hi, self.table_size)
+                self._second = (key, (table, lo, hi))
+            return self._second[1]
 
         def _functions(self, volume):
             prop = volume.GetProperty()
@@ -383,6 +413,10 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
             else:
                 w, h = renderer.GetSize()
             table, lo, hi = self._functions(volume)
+            if self._made[2] is not None:
+                if self.second_functions is None:
+                    return
+                self.tack.second = self._second_table()
             unit = volume.GetProperty().GetScalarOpacityUnitDistance(0)   # finest cells
             moving = renderer.GetRenderWindow().GetDesiredUpdateRate() >= 1.0
             draw = {"sample_distance": self.sample_distance}
@@ -406,5 +440,16 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
             self.timings = {"march_ms": self.tack.timings.get("march_ms"),
                             "render_image_ms": 1000 * (time.perf_counter() - t0),
                             "size": size, "moving": moving}
+
+    def _two_fields():
+        import sys
+
+        found = os.environ.get("TACK_TWO_FIELDS") or os.path.dirname(os.path.abspath(amr_volume))
+        for path in (amr_volume, found):
+            if path not in sys.path:
+                sys.path.insert(0, path)
+        from two_fields import TwoFields
+
+        return TwoFields
 
     return TackOctreeVolumeMapper()
