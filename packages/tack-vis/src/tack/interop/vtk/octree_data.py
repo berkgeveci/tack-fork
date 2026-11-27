@@ -355,6 +355,7 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
             self.pending = False
             self._still = None                 # (key, picture bottom row first, rows done)
             self._row_ms = None
+            self._band_rows = None
             self.tack = None
             self._made = None
             self._table = (None, None, None, None)
@@ -470,12 +471,19 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
                    None if depth is None else float(depth.sum()))
             if self._still is None or self._still[0] != key:
                 self._still = (key, self._base(w, h), 0)
+                self._band_rows = None
             key, picture, done = self._still
             march_ms = 0.0
             if done < h:
+                # Rows cost what the volume behind them does (empty sky is cheap),
+                # so a band grows at most twofold on the last one's cost.
                 rows = (h // 8 if self._row_ms is None
                         else int(self.band_ms / max(self._row_ms, 1e-6)))
-                end = min(h, done + max(rows, 16))
+                if self._band_rows is not None:
+                    rows = min(rows, 2 * self._band_rows)
+                rows = max(rows, 16)
+                self._band_rows = rows
+                end = min(h, done + rows)
                 t = time.perf_counter()
                 band = self.tack.render(_Band(camera, done, end, h), (w, end - done), table,
                                         lo, hi, None if depth is None else depth[done:end],
