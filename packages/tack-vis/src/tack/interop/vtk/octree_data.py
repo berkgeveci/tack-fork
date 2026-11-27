@@ -17,8 +17,12 @@ holds.
   ``data_objects.vtkTackDataSet``.
 - ``TackOctreeReader``: an octree ``.bp`` file, or a directory of them (one step a
   file), as a ``vtkTackOctreeDataSet``.
-- ``TackOctreeLimitDepth``, ``TackOctreeExtractBox``: Tack's octree filters, octree
-  in, octree out; their properties are ``Parameter``s, as the other wrappers'.
+- ``TackOctreeLimitDepth``, ``TackOctreeExtractBox``, ``TackOctreeThreshold``,
+  ``TackOctreeClumps``: Tack's octree filters, octree in, octree out; their
+  properties are ``Parameter``s, as the other wrappers'.
+- ``TackOctreeContour``, ``TackOctreePlaneCut``: an octree in, a surface out, as a
+  ``vtkUnstructuredGrid`` (``dataset_to_vtk``): surfaces are small, and VTK draws
+  and filters them as they are.
 - ``octree_volume_mapper()``: a ``vtkPythonWebGPUVolumeMapper`` that renders its
   input octree with Tack's march, for a volume representation's mapper delegate
   (``vtkVolumeRepresentation.SetMapperDelegate``).
@@ -46,8 +50,10 @@ from vtkmodules.vtkCommonDataModel import vtkDataObject
 from tack.interop.vtk.algorithms import Parameter
 from tack.interop.vtk.data_objects import vtkPythonDataObject, vtkTackDataSet
 
-__all__ = ["TackOctreeExtractBox", "TackOctreeLimitDepth", "TackOctreeReader",
-           "available", "octree_volume_mapper", "vtkTackOctreeDataSet"]
+__all__ = ["TackOctreeClumps", "TackOctreeContour", "TackOctreeExtractBox",
+           "TackOctreeLimitDepth", "TackOctreePlaneCut", "TackOctreeReader",
+           "TackOctreeThreshold", "available", "octree_volume_mapper",
+           "vtkTackOctreeDataSet"]
 
 _VTK_TYPE = {"f32": VTK_FLOAT, "f64": VTK_DOUBLE, "i32": VTK_INT, "i64": VTK_LONG_LONG,
              "u8": VTK_UNSIGNED_CHAR, "u32": VTK_UNSIGNED_INT, "u64": VTK_UNSIGNED_LONG_LONG}
@@ -302,6 +308,107 @@ class TackOctreeExtractBox(_OctreeFilter):
         if self.lower is None or self.upper is None:
             return octree
         return octree_filters.extract_box(octree, list(self.lower), list(self.upper))
+
+
+def _field_of(octree, name):
+    """``name``, or the octree's first field when not given."""
+    if name:
+        if name not in octree.fields:
+            raise ValueError(f"no field {name!r}; the octree has {', '.join(octree.fields)}")
+        return name
+    if not octree.fields:
+        raise ValueError("the octree has no fields")
+    return next(iter(octree.fields))
+
+
+class TackOctreeThreshold(_OctreeFilter):
+    """The leaves whose ``field`` is outside ``[lower, upper]`` hidden
+    (``octree_filters.threshold``): the volume draws only the rest."""
+
+    field = Parameter(None, "the cell field (the octree's first by default)")
+    lower = Parameter(0.0, "the least value kept")
+    upper = Parameter(1.0, "the greatest value kept")
+
+    def compute(self, octree):
+        from tack.dataset import octree_filters
+
+        return octree_filters.threshold(octree, _field_of(octree, self.field),
+                                        float(self.lower), float(self.upper))
+
+
+class TackOctreeClumps(_OctreeFilter):
+    """The connected pieces of the leaves whose ``field`` is in ``[lower, upper]``
+    (through the faces between them), as a field ``clump``: each piece's number
+    from 0, -1 elsewhere (``octree_clumps.clumps``)."""
+
+    field = Parameter(None, "the cell field (the octree's first by default)")
+    lower = Parameter(0.0, "the least value of a clump")
+    upper = Parameter(1.0, "the greatest value of a clump")
+
+    def compute(self, octree):
+        from tack.dataset.octree_clumps import clumps
+
+        return clumps(octree, _field_of(octree, self.field), float(self.lower),
+                      float(self.upper))
+
+
+class _OctreeToSurface(VTKPythonAlgorithmBase):
+    """An octree in, a surface out (``compute`` gives a Tack ``DataSet``), as a
+    ``vtkUnstructuredGrid``."""
+
+    def __init__(self, **parameters):
+        VTKPythonAlgorithmBase.__init__(self, nInputPorts=1,
+                                        inputType="vtkTackOctreeDataSet", nOutputPorts=1,
+                                        outputType="vtkUnstructuredGrid")
+        for name, value in parameters.items():
+            setattr(self, name, value)
+
+    def RequestData(self, request, inInfo, outInfo):
+        from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid
+
+        from tack.interop.vtk import dataset_to_vtk
+
+        source = vtkTackOctreeDataSet.GetData(inInfo[0])
+        if source is None or source.dataset is None:
+            raise RuntimeError(f"{type(self).__name__}: the input holds no octree")
+        made = dataset_to_vtk(self.compute(source.dataset))
+        vtkUnstructuredGrid.GetData(outInfo).ShallowCopy(made)
+        return 1
+
+
+class TackOctreeContour(_OctreeToSurface):
+    """The surface where the cell field ``field`` is ``value``
+    (``octree_contour.contour``: from the dual cells it crosses alone), its points
+    carrying the field. The field's ranges are kept for the input, so another
+    value costs only the surface."""
+
+    field = Parameter(None, "the cell field (the octree's first by default)")
+    value = Parameter(0.5, "the value of the surface")
+
+    def compute(self, octree):
+        from tack.dataset import octree_contour
+
+        name = _field_of(octree, self.field)
+        kept = getattr(self, "_ranges", None)
+        if kept is None or kept[0] is not octree or kept[1] != name:
+            kept = (octree, name, octree_contour.ranges(octree, name))
+            self._ranges = kept
+        return octree_contour.contour(octree, name, float(self.value), kept[2])
+
+
+class TackOctreePlaneCut(_OctreeToSurface):
+    """The plane through ``origin`` with ``normal`` (world coordinates) through the
+    visible leaves (``octree_cut.plane_cut``): a polygon per leaf it crosses, every
+    field as cell data, exact (nothing interpolated)."""
+
+    origin = Parameter([0.0, 0.0, 0.0], "a point of the plane")
+    normal = Parameter([1.0, 0.0, 0.0], "the plane's normal")
+
+    def compute(self, octree):
+        from tack.dataset.octree_cut import plane_cut
+
+        return plane_cut(octree, [float(v) for v in self.origin],
+                         [float(v) for v in self.normal])
 
 
 # -- drawing --------------------------------------------------------------------------------

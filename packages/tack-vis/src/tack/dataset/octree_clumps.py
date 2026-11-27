@@ -25,7 +25,7 @@ def _in_range(values, marks, refined_or_hidden, lower, upper, labels):
     for n in range(labels.shape[0]):
         v = values[n]
         labels[n] = n if (marks[n] & refined_or_hidden) == 0 and lower <= v and v <= upper \
-            else tack.i64(-1)
+            else -1
 
 
 @tack.kernel
@@ -61,7 +61,7 @@ def _roots(labels, flags):
 @tack.kernel
 def _numbered(labels, numbers, out):
     for n in range(out.shape[0]):
-        out[n] = numbers[labels[n]] - 1 if labels[n] >= 0 else tack.i64(-1)
+        out[n] = numbers[labels[n]] - 1 if labels[n] >= 0 else -1
 
 
 def clumps(octree, name, lower, upper):
@@ -74,8 +74,11 @@ def clumps(octree, name, lower, upper):
 
     n = octree.num_nodes
     found = faces(octree)
+    # 32-bit labels while the nodes' numbers fit: the hooks are atomic minima, which
+    # Metal has for 32-bit integers only.
+    label = tack.i32 if n < 2**31 - 1 else tack.i64
     with octree.device:
-        labels = tack.empty((n,), tack.i64)
+        labels = tack.empty((n,), label)
         if n:
             _in_range(octree._field(name), octree.marks,
                       int(Ghosts.REFINEDCELL | Ghosts.HIDDENCELL), float(lower), float(upper),
@@ -88,8 +91,8 @@ def clumps(octree, name, lower, upper):
                 if int(changed.numpy()[0]) == 0:
                     break
         flags = tack.empty((n,), tack.i32)
-        numbers = tack.empty((n,), tack.i64)
-        clump = tack.empty((n,), tack.i64)
+        numbers = tack.empty((n,), label)
+        clump = tack.empty((n,), label)
         if n:
             _roots(labels, flags)
             inclusive_scan(flags, numbers, n)
