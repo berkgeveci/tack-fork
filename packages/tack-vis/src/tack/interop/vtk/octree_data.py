@@ -325,8 +325,8 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
     ``TACK_TWO_FIELDS``). While the camera moves (the window's desired
     update rate at least 1) the picture is half the size, with longer steps.
 
-    ``progressive`` (off by default) draws a still frame in bands of rows, a band a
-    render of about ``band_ms``: each render shows the rows done and the last
+    ``progressive`` (off by default) draws a still frame in ``bands`` bands of rows
+    (8), a band a render: each render shows the rows done and the last
     moving picture, scaled up, for the rest, and sets ``pending`` while rows are
     left. An application renders again while ``pending`` (on a later turn of its
     event loop, so that a press can come first: the next render is then a moving
@@ -350,12 +350,10 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
             VTKPythonWebGPUVolumeMapperBase.__init__(self)
             #: Still frames in bands of rows (see octree_volume_mapper).
             self.progressive = False
-            self.band_ms = 100.0
+            self.bands = 8
             #: Whether a progressive still frame has rows left.
             self.pending = False
             self._still = None                 # (key, picture bottom row first, rows done)
-            self._row_ms = None
-            self._band_rows = None
             self.tack = None
             self._made = None
             self._table = (None, None, None, None)
@@ -471,25 +469,16 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
                    None if depth is None else float(depth.sum()))
             if self._still is None or self._still[0] != key:
                 self._still = (key, self._base(w, h), 0)
-                self._band_rows = None
             key, picture, done = self._still
             march_ms = 0.0
             if done < h:
-                # Rows cost what the volume behind them does (empty sky is cheap),
-                # so a band grows at most twofold on the last one's cost.
-                rows = (h // 8 if self._row_ms is None
-                        else int(self.band_ms / max(self._row_ms, 1e-6)))
-                if self._band_rows is not None:
-                    rows = min(rows, 2 * self._band_rows)
-                rows = max(rows, 16)
-                self._band_rows = rows
-                end = min(h, done + rows)
-                t = time.perf_counter()
+                # Equal bands: a row costs what the volume behind it does (empty
+                # sky next to nothing, the plume ten times more), which no band's
+                # cost predicts for the next.
+                end = min(h, done + max(-(-h // max(self.bands, 1)), 16))
                 band = self.tack.render(_Band(camera, done, end, h), (w, end - done), table,
                                         lo, hi, None if depth is None else depth[done:end],
                                         unit_distance=unit, aspect=w / h, **draw)
-                elapsed = 1000 * (time.perf_counter() - t)
-                self._row_ms = elapsed / (end - done)
                 march_ms = self.tack.timings.get("march_ms", 0.0)
                 picture[h - end:h - done] = band[::-1]       # VTK's rows: bottom first
                 done = end
