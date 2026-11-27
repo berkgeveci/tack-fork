@@ -12,10 +12,11 @@ to VTK data (``OnConvertTo``, which ``vtkExternalDataToDataObject`` calls). The
 readers, the filters and the volume mapper read the ``OctreeDataSet`` the object
 holds.
 
-- ``vtkTackOctree``: an ``OctreeDataSet`` (its cells, for VTK, are its leaves; its
-  fields cell data), converted to a ``vtkHyperTreeGrid``.
+- ``vtkTackOctreeDataSet``: an ``OctreeDataSet`` (its cells, for VTK, are its
+  leaves; its fields cell data), converted to a ``vtkHyperTreeGrid``; a
+  ``data_objects.vtkTackDataSet``.
 - ``TackOctreeReader``: an octree ``.bp`` file, or a directory of them (one step a
-  file), as a ``vtkTackOctree``.
+  file), as a ``vtkTackOctreeDataSet``.
 - ``TackOctreeLimitDepth``, ``TackOctreeExtractBox``: Tack's octree filters, octree
   in, octree out; their properties are ``Parameter``s, as the other wrappers'.
 - ``octree_volume_mapper()``: a ``vtkPythonWebGPUVolumeMapper`` that renders its
@@ -43,14 +44,10 @@ from vtkmodules.vtkCommonCore import (
 from vtkmodules.vtkCommonDataModel import vtkDataObject
 
 from tack.interop.vtk.algorithms import Parameter
-
-try:
-    from vtkmodules.vtkFiltersPython import vtkPythonDataObject
-except ImportError:                       # a VTK without FiltersPython (the wheels)
-    vtkPythonDataObject = None
+from tack.interop.vtk.data_objects import vtkPythonDataObject, vtkTackDataSet
 
 __all__ = ["TackOctreeExtractBox", "TackOctreeLimitDepth", "TackOctreeReader",
-           "available", "octree_volume_mapper", "vtkTackOctree"]
+           "available", "octree_volume_mapper", "vtkTackOctreeDataSet"]
 
 _VTK_TYPE = {"f32": VTK_FLOAT, "f64": VTK_DOUBLE, "i32": VTK_INT, "i64": VTK_LONG_LONG,
              "u8": VTK_UNSIGNED_CHAR, "u32": VTK_UNSIGNED_INT, "u64": VTK_UNSIGNED_LONG_LONG}
@@ -66,29 +63,11 @@ def available():
     return None
 
 
-_Base = vtkPythonDataObject if vtkPythonDataObject is not None else object
-
-
-class vtkTackOctree(_Base):
-    """An ``OctreeDataSet`` in a VTK pipeline. Shallow and deep copies share it: a
-    Tack dataset is not changed in place by the filters that pass it on."""
+class vtkTackOctreeDataSet(vtkTackDataSet):
+    """An ``OctreeDataSet`` in a VTK pipeline: for VTK, its cells are its leaves and
+    its fields cell data."""
 
     kind = "tack.octree"
-
-    def __init__(self, dataset=None):
-        self.dataset = dataset
-
-    def OnShallowCopy(self, source):
-        self.dataset = getattr(source, "dataset", None)
-
-    def OnDeepCopy(self, source):
-        self.dataset = getattr(source, "dataset", None)
-
-    def OnInitialize(self):
-        self.dataset = None
-
-    def OnPrintSelf(self, indent):
-        return f"{indent}DataSet: {self.dataset!r}\n"
 
     def OnGetActualMemorySize(self):
         o = self.dataset
@@ -141,8 +120,8 @@ class vtkTackOctree(_Base):
 
 def _octree_output(outInfo):
     info = outInfo.GetInformationObject(0)
-    if not isinstance(info.Get(vtkDataObject.DATA_OBJECT()), vtkTackOctree):
-        info.Set(vtkDataObject.DATA_OBJECT(), vtkTackOctree())
+    if not isinstance(info.Get(vtkDataObject.DATA_OBJECT()), vtkTackOctreeDataSet):
+        info.Set(vtkDataObject.DATA_OBJECT(), vtkTackOctreeDataSet())
     return 1
 
 
@@ -178,13 +157,13 @@ def _field_names(path):
 class TackOctreeReader(VTKPythonAlgorithmBase):
     """An octree ``.bp`` file (``tack.dataset.octree_io``), or a directory of them,
     one step a file in the order of the number in their names, as a
-    ``vtkTackOctree`` on Tack's default device. ``fields`` selects the fields read
+    ``vtkTackOctreeDataSet`` on Tack's default device. ``fields`` selects the fields
     (all by default). Every process reads the whole step (piece requests are not
     yet split)."""
 
     def __init__(self):
         VTKPythonAlgorithmBase.__init__(self, nInputPorts=0, nOutputPorts=1,
-                                        outputType="vtkTackOctree")
+                                        outputType="vtkTackOctreeDataSet")
         self._file_name = None
         self._files, self._times = [], []
         self._fields = vtkDataArraySelection()
@@ -253,7 +232,7 @@ class TackOctreeReader(VTKPythonAlgorithmBase):
             dataset = octree_io.read_octree(self._files[step], fields=names,
                                             device=tack.get_default_device())
             self._read = (key, dataset)
-        output = vtkTackOctree.GetData(outInfo)
+        output = vtkTackOctreeDataSet.GetData(outInfo)
         output.dataset = self._read[1]
         if len(self._times) > 1:
             output.GetInformation().Set(vtkDataObject.DATA_TIME_STEP(), self._times[step])
@@ -267,8 +246,9 @@ class _OctreeFilter(VTKPythonAlgorithmBase):
     """An octree in, an octree out (``compute``)."""
 
     def __init__(self, **parameters):
-        VTKPythonAlgorithmBase.__init__(self, nInputPorts=1, inputType="vtkTackOctree",
-                                        nOutputPorts=1, outputType="vtkTackOctree")
+        VTKPythonAlgorithmBase.__init__(self, nInputPorts=1,
+                                        inputType="vtkTackOctreeDataSet", nOutputPorts=1,
+                                        outputType="vtkTackOctreeDataSet")
         for name, value in parameters.items():
             setattr(self, name, value)
 
@@ -276,10 +256,10 @@ class _OctreeFilter(VTKPythonAlgorithmBase):
         return _octree_output(outInfo)
 
     def RequestData(self, request, inInfo, outInfo):
-        source = vtkTackOctree.GetData(inInfo[0])
+        source = vtkTackOctreeDataSet.GetData(inInfo[0])
         if source is None or source.dataset is None:
             raise RuntimeError(f"{type(self).__name__}: the input holds no octree")
-        vtkTackOctree.GetData(outInfo).dataset = self.compute(source.dataset)
+        vtkTackOctreeDataSet.GetData(outInfo).dataset = self.compute(source.dataset)
         return 1
 
 
@@ -315,7 +295,7 @@ class TackOctreeExtractBox(_OctreeFilter):
 
 def octree_volume_mapper(amr_volume=None, **renderer_options):
     """A ``vtkPythonWebGPUVolumeMapper`` (VTK's WebGPU renderer) whose picture Tack
-    renders from its input, a ``vtkTackOctree``: the field its array name gives
+    renders from its input, a ``vtkTackOctreeDataSet``: the field its array name gives
     (the representation sets it), through the volume property's transfer functions.
     For ``vtkVolumeRepresentation.SetMapperDelegate``. ``amr_volume``: the AMR volume
     work's tools (``tack_march``, ``tack_composite``), by default ``TACK_AMR_VOLUME``.
@@ -353,7 +333,7 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
 
         def _renderer(self):
             data = self.GetInputDataObject(0, 0)
-            if not isinstance(data, vtkTackOctree) or data.dataset is None:
+            if not isinstance(data, vtkTackOctreeDataSet) or data.dataset is None:
                 return None
             fields = list(data.dataset.fields)
             name = self.GetArrayName() or (fields[0] if fields else None)
