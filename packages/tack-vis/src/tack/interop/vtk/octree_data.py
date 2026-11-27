@@ -133,7 +133,7 @@ def _steps_of(path):
     their names (a cycle, ``pv_insitu_15159.bp``), each a step at that number; a file
     alone at time 0."""
     path = Path(path)
-    if not path.is_dir():
+    if not path.is_dir() or path.suffix == ".bp":          # an ADIOS2 file is a directory
         return [path], [0.0]
     files = [p for p in path.iterdir() if p.suffix == ".bp"]
     number = [int(m.group(1)) if (m := re.search(r"(\d+)\D*$", p.stem)) else None
