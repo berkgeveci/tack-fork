@@ -26,13 +26,32 @@ class vtkTackDataSet(vtkPythonDataObject if vtkPythonDataObject is not None else
     kind = "tack"
 
     def __init__(self, dataset=None):
-        self.dataset = dataset
+        self._dataset = dataset
+        self._cache = {}
+
+    @property
+    def dataset(self):
+        return self._dataset
+
+    @dataset.setter
+    def dataset(self, data):
+        self._dataset = data
+        self._cache = {}
+
+    def cached(self, key, compute):
+        """``compute()``, once per dataset: what VTK asks of the data every frame (its
+        summary, a range) is computed once and shared by the object's copies, since
+        a Tack dataset does not change once made."""
+        if key not in self._cache:
+            self._cache[key] = compute()
+        return self._cache[key]
 
     def OnShallowCopy(self, source):
-        self.dataset = getattr(source, "dataset", None)
+        self._dataset = getattr(source, "dataset", None)
+        self._cache = getattr(source, "_cache", {}) if self._dataset is not None else {}
 
     def OnDeepCopy(self, source):
-        self.dataset = getattr(source, "dataset", None)
+        self.OnShallowCopy(source)
 
     def OnInitialize(self):
         self.dataset = None

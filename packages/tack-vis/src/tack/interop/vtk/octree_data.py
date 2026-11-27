@@ -76,35 +76,49 @@ class vtkTackOctreeDataSet(vtkTackDataSet):
         held = [o.tree, o.level, o.key, o.marks, *o.fields.values()]
         return sum(a.nbytes for a in held) // 1024
 
-    def OnDescribe(self, summary):
+    def _summary(self):
+        """``(bounds or None, leaves, [(name, components, VTK type)])``."""
         from tack.dataset.octree import _root_cells
 
         o = self.dataset
-        if o is None:
-            return False
-        summary.SetKind(self.kind)
         lo, size = _root_cells(o.roots)
         held = np.unique(o._tree)
+        bounds = None
         if len(held):
             low = lo[held].min(axis=0) + np.asarray(o.origin)
             high = (lo[held] + size[held]).max(axis=0) + np.asarray(o.origin)
-            summary.SetBounds(low[0], high[0], low[1], high[1], low[2], high[2])
-        summary.SetNumberOfElements(CELLS, int(np.count_nonzero(o.is_leaf)))
-        for name, values in o.fields.items():
-            summary.AddArray(name, CELLS, getattr(values, "_vector_n", 0) or 1,
-                             _VTK_TYPE.get(str(values.dtype), VTK_DOUBLE))
+            bounds = [float(v) for pair in zip(low, high) for v in pair]
+        arrays = [(name, getattr(values, "_vector_n", 0) or 1,
+                   _VTK_TYPE.get(str(values.dtype), VTK_DOUBLE))
+                  for name, values in o.fields.items()]
+        return bounds, int(np.count_nonzero(o.is_leaf)), arrays
+
+    def OnDescribe(self, summary):
+        if self.dataset is None:
+            return False
+        bounds, leaves, arrays = self.cached("summary", self._summary)
+        summary.SetKind(self.kind)
+        if bounds is not None:
+            summary.SetBounds(*bounds)
+        summary.SetNumberOfElements(CELLS, leaves)
+        for name, components, vtk_type in arrays:
+            summary.AddArray(name, CELLS, components, vtk_type)
         return True
 
     def OnComputeRange(self, name, association, component):
         """The range of a scalar field's visible leaves (``statistics``, over every
-        rank the octree's world holds)."""
+        rank the octree's world holds), computed once per field."""
         from tack.dataset.algorithms.statistics import statistics
 
         o = self.dataset
         if o is None or association != CELLS or name not in o.fields or component > 0:
             return None
-        s = statistics(o, name)
-        return (float(s.min), float(s.max))
+
+        def compute():
+            s = statistics(o, name)
+            return (float(s.min), float(s.max))
+
+        return self.cached(("range", name), compute)
 
     def OnGetConvertedDataObjectType(self):
         return VTK_HYPER_TREE_GRID
