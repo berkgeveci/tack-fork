@@ -323,7 +323,15 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
     each sample: two volumes that overlap, drawn as one (the Deep Water Impact
     tools' ``two_fields.TwoFields``, found beside ``amr_volume`` or at
     ``TACK_TWO_FIELDS``). While the camera moves (the window's desired
-    update rate at least 1) the picture is half the size, with longer steps."""
+    update rate at least 1) the picture is half the size, with longer steps.
+
+    ``progressive`` (off by default) draws a still frame in bands of rows, a band a
+    render of about ``band_ms``: each render shows the rows done and the last
+    moving picture, scaled up, for the rest, and sets ``pending`` while rows are
+    left. An application renders again while ``pending`` (on a later turn of its
+    event loop, so that a press can come first: the next render is then a moving
+    one, which gives the still frame up). A finished still frame is kept: drawn
+    again for the same view, data and functions, it costs no march."""
     import time
 
     from vtkmodules.util.vtkWebGPUVolumeMapper import VTKPythonWebGPUVolumeMapperBase
@@ -340,6 +348,13 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
     class TackOctreeVolumeMapper(VTKPythonWebGPUVolumeMapperBase):
         def __init__(self):
             VTKPythonWebGPUVolumeMapperBase.__init__(self)
+            #: Still frames in bands of rows (see octree_volume_mapper).
+            self.progressive = False
+            self.band_ms = 100.0
+            #: Whether a progressive still frame has rows left.
+            self.pending = False
+            self._still = None                 # (key, picture bottom row first, rows done)
+            self._row_ms = None
             self.tack = None
             self._made = None
             self._table = (None, None, None, None)
@@ -432,14 +447,84 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
                     size = (depth.shape[1], depth.shape[0])
                 elif step > 1:
                     size = (max(w // step, 1), max(h // step, 1))
-            picture = self.tack.render(renderer.GetActiveCamera(), size, table, lo, hi, depth,
+            camera = renderer.GetActiveCamera()
+            if self.progressive and not moving:
+                self._band(camera, w, h, table, lo, hi, depth, unit, draw, t0)
+                return
+            self.pending, self._still = False, None
+            picture = self.tack.render(camera, size, table, lo, hi, depth,
                                        unit_distance=unit, aspect=w / h, **draw)
             # VTK's rows start at the bottom. The array is kept until the next frame.
             self._image = np.ascontiguousarray(picture[::-1]).reshape(-1, 4)
+            self._image_size = size
             self.SetImage(vtkFloatArray(self._image), size[0], size[1])
             self.timings = {"march_ms": self.tack.timings.get("march_ms"),
                             "render_image_ms": 1000 * (time.perf_counter() - t0),
                             "size": size, "moving": moving}
+
+        def _band(self, camera, w, h, table, lo, hi, depth, unit, draw, t0):
+            """The next band of a progressive still frame (see octree_volume_mapper)."""
+            m = camera.GetCompositeProjectionTransformMatrix(w / h, 0, 1)
+            key = (tuple(m.GetElement(i, j) for i in range(4) for j in range(4)), w, h,
+                   self._made, self._table[0], self._second[0], unit,
+                   None if depth is None else float(depth.sum()))
+            if self._still is None or self._still[0] != key:
+                self._still = (key, self._base(w, h), 0)
+            key, picture, done = self._still
+            march_ms = 0.0
+            if done < h:
+                rows = (h // 8 if self._row_ms is None
+                        else int(self.band_ms / max(self._row_ms, 1e-6)))
+                end = min(h, done + max(rows, 16))
+                t = time.perf_counter()
+                band = self.tack.render(_Band(camera, done, end, h), (w, end - done), table,
+                                        lo, hi, None if depth is None else depth[done:end],
+                                        unit_distance=unit, aspect=w / h, **draw)
+                elapsed = 1000 * (time.perf_counter() - t)
+                self._row_ms = elapsed / (end - done)
+                march_ms = self.tack.timings.get("march_ms", 0.0)
+                picture[h - end:h - done] = band[::-1]       # VTK's rows: bottom first
+                done = end
+                self._still = (key, picture, done)
+            self.pending = done < h
+            self._image, self._image_size = picture.reshape(-1, 4), (w, h)
+            self.SetImage(vtkFloatArray(self._image), w, h)
+            self.timings = {"march_ms": march_ms,
+                            "render_image_ms": 1000 * (time.perf_counter() - t0),
+                            "size": (w, h), "moving": False, "rows": (done, h)}
+
+        def _base(self, w, h):
+            """What a progressive still frame starts from: the last picture (a moving
+            one, mostly), scaled to ``w`` by ``h``, bottom row first; else nothing."""
+            if self._image is None:
+                return np.zeros((h, w, 4), np.float32)
+            sw, sh = self._image_size
+            last = self._image.reshape(sh, sw, 4)
+            rows = (np.arange(h) * sh) // h
+            cols = (np.arange(w) * sw) // w
+            return np.ascontiguousarray(last[rows][:, cols], np.float32)
+
+    class _Band:
+        """A camera that sees rows ``first`` to ``end`` (from the top) of what
+        ``camera`` sees in a picture ``rows`` high: its projection narrowed to them,
+        so a march of a picture ``end - first`` rows high draws just those rows."""
+
+        def __init__(self, camera, first, end, rows):
+            self.camera, self.first, self.end, self.rows = camera, first, end, rows
+
+        def GetCompositeProjectionTransformMatrix(self, aspect, near, far):
+            from vtkmodules.vtkCommonMath import vtkMatrix4x4
+
+            m = self.camera.GetCompositeProjectionTransformMatrix(aspect, near, far)
+            # The band's y in [-1, 1] is the full picture's y in [bottom, top].
+            scale = (self.end - self.first) / self.rows
+            centre = 1.0 - (self.first + self.end) / self.rows
+            narrow = vtkMatrix4x4()
+            narrow.SetElement(1, 1, 1.0 / scale)
+            narrow.SetElement(1, 3, -centre / scale)
+            out = vtkMatrix4x4()
+            vtkMatrix4x4.Multiply4x4(narrow, m, out)
+            return out
 
     def _two_fields():
         import sys
