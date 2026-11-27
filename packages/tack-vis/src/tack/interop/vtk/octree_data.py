@@ -1,0 +1,416 @@
+# SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Tack octrees in VTK pipelines as ``vtkExternalDataObject``s (study,
+``study/octree-filters``; needs a VTK with ``vtkExternalDataObject``, VTK branch
+``external-data-object``).
+
+VTK sees only what its machinery needs (the vault's Python data objects proposal,
+"The C++ layer's minimal API"): the object's life (``vtkPythonDataObject``), a
+summary (``OnDescribe``), a range when asked (``OnComputeRange``) and a conversion
+to VTK data (``OnConvertTo``, which ``vtkExternalDataToDataObject`` calls). The
+readers, the filters and the volume mapper read the ``OctreeDataSet`` the object
+holds.
+
+- ``vtkTackOctree``: an ``OctreeDataSet`` (its cells, for VTK, are its leaves; its
+  fields cell data), converted to a ``vtkHyperTreeGrid``.
+- ``TackOctreeReader``: an octree ``.bp`` file, or a directory of them (one step a
+  file), as a ``vtkTackOctree``.
+- ``TackOctreeLimitDepth``, ``TackOctreeExtractBox``: Tack's octree filters, octree
+  in, octree out; their properties are ``Parameter``s, as the other wrappers'.
+- ``octree_volume_mapper()``: a ``vtkPythonWebGPUVolumeMapper`` that renders its
+  input octree with Tack's march, for a volume representation's mapper delegate
+  (``vtkVolumeRepresentation.SetMapperDelegate``).
+"""
+
+import os
+import re
+from pathlib import Path
+
+import numpy as np
+from vtkmodules.util.vtkAlgorithm import VTKPythonAlgorithmBase
+from vtkmodules.vtkCommonCore import (
+    VTK_DOUBLE,
+    VTK_FLOAT,
+    VTK_HYPER_TREE_GRID,
+    VTK_INT,
+    VTK_LONG_LONG,
+    VTK_UNSIGNED_CHAR,
+    VTK_UNSIGNED_INT,
+    VTK_UNSIGNED_LONG_LONG,
+    vtkDataArraySelection,
+)
+from vtkmodules.vtkCommonDataModel import vtkDataObject
+
+from tack.interop.vtk.algorithms import Parameter
+
+try:
+    from vtkmodules.vtkFiltersPython import vtkPythonDataObject
+except ImportError:                       # a VTK without FiltersPython (the wheels)
+    vtkPythonDataObject = None
+
+__all__ = ["TackOctreeExtractBox", "TackOctreeLimitDepth", "TackOctreeReader",
+           "available", "octree_volume_mapper", "vtkTackOctree"]
+
+_VTK_TYPE = {"f32": VTK_FLOAT, "f64": VTK_DOUBLE, "i32": VTK_INT, "i64": VTK_LONG_LONG,
+             "u8": VTK_UNSIGNED_CHAR, "u32": VTK_UNSIGNED_INT, "u64": VTK_UNSIGNED_LONG_LONG}
+CELLS = vtkDataObject.FIELD_ASSOCIATION_CELLS
+
+
+def available():
+    """None when this VTK can carry octrees, else why not."""
+    if vtkPythonDataObject is None:
+        return "this VTK has no vtkPythonDataObject (FiltersPython)"
+    if not hasattr(vtkPythonDataObject, "Describe"):
+        return "this VTK's vtkPythonDataObject is no vtkExternalDataObject"
+    return None
+
+
+_Base = vtkPythonDataObject if vtkPythonDataObject is not None else object
+
+
+class vtkTackOctree(_Base):
+    """An ``OctreeDataSet`` in a VTK pipeline. Shallow and deep copies share it: a
+    Tack dataset is not changed in place by the filters that pass it on."""
+
+    kind = "tack.octree"
+
+    def __init__(self, dataset=None):
+        self.dataset = dataset
+
+    def OnShallowCopy(self, source):
+        self.dataset = getattr(source, "dataset", None)
+
+    def OnDeepCopy(self, source):
+        self.dataset = getattr(source, "dataset", None)
+
+    def OnInitialize(self):
+        self.dataset = None
+
+    def OnPrintSelf(self, indent):
+        return f"{indent}DataSet: {self.dataset!r}\n"
+
+    def OnGetActualMemorySize(self):
+        o = self.dataset
+        if o is None:
+            return 0
+        held = [o.tree, o.level, o.key, o.marks, *o.fields.values()]
+        return sum(a.nbytes for a in held) // 1024
+
+    def OnDescribe(self, summary):
+        from tack.dataset.octree import _root_cells
+
+        o = self.dataset
+        if o is None:
+            return False
+        summary.SetKind(self.kind)
+        lo, size = _root_cells(o.roots)
+        held = np.unique(o._tree)
+        if len(held):
+            low = lo[held].min(axis=0) + np.asarray(o.origin)
+            high = (lo[held] + size[held]).max(axis=0) + np.asarray(o.origin)
+            summary.SetBounds(low[0], high[0], low[1], high[1], low[2], high[2])
+        summary.SetNumberOfElements(CELLS, int(np.count_nonzero(o.is_leaf)))
+        for name, values in o.fields.items():
+            summary.AddArray(name, CELLS, getattr(values, "_vector_n", 0) or 1,
+                             _VTK_TYPE.get(str(values.dtype), VTK_DOUBLE))
+        return True
+
+    def OnComputeRange(self, name, association, component):
+        """The range of a scalar field's visible leaves (``statistics``, over every
+        rank the octree's world holds)."""
+        from tack.dataset.algorithms.statistics import statistics
+
+        o = self.dataset
+        if o is None or association != CELLS or name not in o.fields or component > 0:
+            return None
+        s = statistics(o, name)
+        return (float(s.min), float(s.max))
+
+    def OnGetConvertedDataObjectType(self):
+        return VTK_HYPER_TREE_GRID
+
+    def OnConvertTo(self, output):
+        from tack.interop.vtk import _octree_to_htg
+
+        if self.dataset is None:
+            return False
+        output.ShallowCopy(_octree_to_htg(self.dataset))
+        return True
+
+
+def _octree_output(outInfo):
+    info = outInfo.GetInformationObject(0)
+    if not isinstance(info.Get(vtkDataObject.DATA_OBJECT()), vtkTackOctree):
+        info.Set(vtkDataObject.DATA_OBJECT(), vtkTackOctree())
+    return 1
+
+
+# -- the reader ---------------------------------------------------------------------------
+
+
+def _steps_of(path):
+    """``(files, times)``: a directory's ``.bp`` octrees in the order of the number in
+    their names (a cycle, ``pv_insitu_15159.bp``), each a step at that number; a file
+    alone at time 0."""
+    path = Path(path)
+    if not path.is_dir():
+        return [path], [0.0]
+    files = [p for p in path.iterdir() if p.suffix == ".bp"]
+    number = [int(m.group(1)) if (m := re.search(r"(\d+)\D*$", p.stem)) else None
+              for p in files]
+    if all(n is not None for n in number) and len(set(number)) == len(number):
+        order = sorted(range(len(files)), key=number.__getitem__)
+        return [files[k] for k in order], [float(number[k]) for k in order]
+    files.sort()
+    return files, [float(k) for k in range(len(files))]
+
+
+def _field_names(path):
+    from adios2 import Stream
+
+    with Stream(str(path), "r") as s:
+        for _ in s.steps():
+            return [n for n in s.read_attribute("fields") if n]
+    return []
+
+
+class TackOctreeReader(VTKPythonAlgorithmBase):
+    """An octree ``.bp`` file (``tack.dataset.octree_io``), or a directory of them,
+    one step a file in the order of the number in their names, as a
+    ``vtkTackOctree`` on Tack's default device. ``fields`` selects the fields read
+    (all by default). Every process reads the whole step (piece requests are not
+    yet split)."""
+
+    def __init__(self):
+        VTKPythonAlgorithmBase.__init__(self, nInputPorts=0, nOutputPorts=1,
+                                        outputType="vtkTackOctree")
+        self._file_name = None
+        self._files, self._times = [], []
+        self._fields = vtkDataArraySelection()
+        self._fields.AddObserver("ModifiedEvent", lambda *_: self.Modified())
+        self._read = (None, None)
+
+    @property
+    def file_name(self):
+        return self._file_name
+
+    @file_name.setter
+    def file_name(self, path):
+        path = os.path.expanduser(str(path)) if path else None
+        if path != self._file_name:
+            self._file_name = path
+            self._files, self._times = _steps_of(path) if path else ([], [])
+            self._fields.RemoveAllArrays()
+            for name in _field_names(self._files[0]) if self._files else []:
+                self._fields.AddArray(name, True)
+            self._read = (None, None)
+            self.Modified()
+
+    def SetFileName(self, path):
+        self.file_name = path
+
+    @property
+    def fields(self):
+        """The fields to read (a vtkDataArraySelection, filled from the file)."""
+        return self._fields
+
+    @property
+    def times(self):
+        return list(self._times)
+
+    def RequestDataObject(self, request, inInfo, outInfo):
+        return _octree_output(outInfo)
+
+    def RequestInformation(self, request, inInfo, outInfo):
+        from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline as SDDP
+
+        info = outInfo.GetInformationObject(0)
+        info.Remove(SDDP.TIME_STEPS())
+        info.Remove(SDDP.TIME_RANGE())
+        if len(self._times) > 1:
+            info.Set(SDDP.TIME_STEPS(), self._times, len(self._times))
+            info.Set(SDDP.TIME_RANGE(), [self._times[0], self._times[-1]], 2)
+        return 1
+
+    def RequestData(self, request, inInfo, outInfo):
+        from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline as SDDP
+
+        import tack
+        from tack.dataset import octree_io
+
+        if not self._files:
+            raise RuntimeError("TackOctreeReader: no file name")
+        info = outInfo.GetInformationObject(0)
+        step = 0
+        if info.Has(SDDP.UPDATE_TIME_STEP()) and len(self._times) > 1:
+            t = info.Get(SDDP.UPDATE_TIME_STEP())
+            step = int(np.argmin(np.abs(np.asarray(self._times) - t)))
+        names = [self._fields.GetArrayName(i) for i in range(self._fields.GetNumberOfArrays())
+                 if self._fields.GetArraySetting(i)]
+        key = (step, tuple(names))
+        if self._read[0] != key:
+            dataset = octree_io.read_octree(self._files[step], fields=names,
+                                            device=tack.get_default_device())
+            self._read = (key, dataset)
+        output = vtkTackOctree.GetData(outInfo)
+        output.dataset = self._read[1]
+        if len(self._times) > 1:
+            output.GetInformation().Set(vtkDataObject.DATA_TIME_STEP(), self._times[step])
+        return 1
+
+
+# -- filters --------------------------------------------------------------------------------
+
+
+class _OctreeFilter(VTKPythonAlgorithmBase):
+    """An octree in, an octree out (``compute``)."""
+
+    def __init__(self, **parameters):
+        VTKPythonAlgorithmBase.__init__(self, nInputPorts=1, inputType="vtkTackOctree",
+                                        nOutputPorts=1, outputType="vtkTackOctree")
+        for name, value in parameters.items():
+            setattr(self, name, value)
+
+    def RequestDataObject(self, request, inInfo, outInfo):
+        return _octree_output(outInfo)
+
+    def RequestData(self, request, inInfo, outInfo):
+        source = vtkTackOctree.GetData(inInfo[0])
+        if source is None or source.dataset is None:
+            raise RuntimeError(f"{type(self).__name__}: the input holds no octree")
+        vtkTackOctree.GetData(outInfo).dataset = self.compute(source.dataset)
+        return 1
+
+
+class TackOctreeLimitDepth(_OctreeFilter):
+    """The octree down to ``depth`` levels below its roots: deeper leaves are merged
+    into their ancestors at that level (``octree_filters.limit_depth``)."""
+
+    depth = Parameter(4, "the deepest level kept")
+
+    def compute(self, octree):
+        from tack.dataset import octree_filters
+
+        return octree_filters.limit_depth(octree, int(self.depth))
+
+
+class TackOctreeExtractBox(_OctreeFilter):
+    """The trees meeting the box from ``lower`` to ``upper``
+    (``octree_filters.extract_box``)."""
+
+    lower = Parameter(None, "the box's lower corner (x, y, z)")
+    upper = Parameter(None, "the box's upper corner (x, y, z)")
+
+    def compute(self, octree):
+        from tack.dataset import octree_filters
+
+        if self.lower is None or self.upper is None:
+            return octree
+        return octree_filters.extract_box(octree, list(self.lower), list(self.upper))
+
+
+# -- drawing --------------------------------------------------------------------------------
+
+
+def octree_volume_mapper(amr_volume=None, **renderer_options):
+    """A ``vtkPythonWebGPUVolumeMapper`` (VTK's WebGPU renderer) whose picture Tack
+    renders from its input, a ``vtkTackOctree``: the field its array name gives
+    (the representation sets it), through the volume property's transfer functions.
+    For ``vtkVolumeRepresentation.SetMapperDelegate``. ``amr_volume``: the AMR volume
+    work's tools (``tack_march``, ``tack_composite``), by default ``TACK_AMR_VOLUME``.
+
+    The volume property's opacity unit distance is counted in the octree's finest
+    cells (VTK's default, 1, is one). While the camera moves (the window's desired
+    update rate at least 1) the picture is half the size, with longer steps."""
+    import time
+
+    from vtkmodules.util.vtkWebGPUVolumeMapper import VTKPythonWebGPUVolumeMapperBase
+    from vtkmodules.vtkCommonCore import vtkFloatArray
+
+    from tack.dataset import octree_volume
+
+    amr_volume = amr_volume or os.environ.get("TACK_AMR_VOLUME")
+    if not amr_volume:
+        raise RuntimeError("octree_volume_mapper: give amr_volume or set TACK_AMR_VOLUME "
+                           "(the AMR volume work's tools: tack_march, tack_composite)")
+    options = {"blend": 2, "macrocells": 256, "divide": 2, "balanced": 1, **renderer_options}
+
+    class TackOctreeVolumeMapper(VTKPythonWebGPUVolumeMapperBase):
+        def __init__(self):
+            VTKPythonWebGPUVolumeMapperBase.__init__(self)
+            self.tack = None
+            self._made = None
+            self._table = (None, None, None, None)
+            self._image = None
+            self.sample_distance = 0.5
+            self.interactive_sample_distance = 1.0
+            self.interactive_steps = 400
+            self.interactive_scale = 0.5
+            self.table_size = 256
+            #: The last frame's parts, in ms.
+            self.timings = {}
+
+        def _renderer(self):
+            data = self.GetInputDataObject(0, 0)
+            if not isinstance(data, vtkTackOctree) or data.dataset is None:
+                return None
+            fields = list(data.dataset.fields)
+            name = self.GetArrayName() or (fields[0] if fields else None)
+            if name not in fields:
+                return None
+            key = (id(data.dataset), name)
+            if self._made != key:
+                self.tack = octree_volume.OctreeRenderer(data.dataset, name, amr_volume,
+                                                         **options)
+                self._made = key
+                self._table = (None, None, None, None)
+            return self.tack
+
+        def _functions(self, volume):
+            prop = volume.GetProperty()
+            color, opacity = prop.GetRGBTransferFunction(0), prop.GetScalarOpacity(0)
+            key = (color.GetMTime(), opacity.GetMTime(), self.table_size, self._made)
+            if self._table[0] != key:
+                lo = min(color.GetRange()[0], opacity.GetRange()[0])
+                hi = max(color.GetRange()[1], opacity.GetRange()[1])
+                self._table = (key, self.tack.table(color, opacity, lo, hi, self.table_size),
+                               lo, hi)
+            return self._table[1:]
+
+        def RenderImage(self, renderer, volume):
+            t0 = time.perf_counter()
+            if self._renderer() is None:
+                return
+            w, h = self.GetDepthSize()
+            depth = None
+            if w > 0:
+                depth = np.asarray(self.GetDepth()).reshape(h, w)[::-1]       # top row first
+            else:
+                w, h = renderer.GetSize()
+            table, lo, hi = self._functions(volume)
+            unit = volume.GetProperty().GetScalarOpacityUnitDistance(0)   # finest cells
+            moving = renderer.GetRenderWindow().GetDesiredUpdateRate() >= 1.0
+            draw = {"sample_distance": self.sample_distance}
+            size = (w, h)
+            if moving:
+                b = self.tack.bounds
+                diagonal = float(np.linalg.norm([b[1] - b[0], b[3] - b[2], b[5] - b[4]]))
+                draw = {"sample_distance": self.interactive_sample_distance,
+                        "min_step": diagonal / self.interactive_steps, "jitter": 1.0}
+                step = max(round(1.0 / self.interactive_scale), 1)
+                if step > 1 and depth is not None:
+                    depth = depth[::step, ::step]
+                    size = (depth.shape[1], depth.shape[0])
+                elif step > 1:
+                    size = (max(w // step, 1), max(h // step, 1))
+            picture = self.tack.render(renderer.GetActiveCamera(), size, table, lo, hi, depth,
+                                       unit_distance=unit, aspect=w / h, **draw)
+            # VTK's rows start at the bottom. The array is kept until the next frame.
+            self._image = np.ascontiguousarray(picture[::-1]).reshape(-1, 4)
+            self.SetImage(vtkFloatArray(self._image), size[0], size[1])
+            self.timings = {"march_ms": self.tack.timings.get("march_ms"),
+                            "render_image_ms": 1000 * (time.perf_counter() - t0),
+                            "size": size, "moving": moving}
+
+    return TackOctreeVolumeMapper()
