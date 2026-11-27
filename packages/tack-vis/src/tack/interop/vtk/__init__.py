@@ -2204,8 +2204,12 @@ def _octree_to_htg(octree):
     refined = (marks & Ghosts.REFINEDCELL) != 0
     cursor = vtkHyperTreeGridNonOrientedCursor()
     start = 0
-    for t in np.unique(tree):
-        rows = order[tree[order] == t]
+    # ``order`` is by tree first: each tree's rows are one run of it.
+    sorted_trees = tree[order]
+    trees, firsts = np.unique(sorted_trees, return_index=True)
+    ends = np.append(firsts[1:], len(order))
+    for t, first, end in zip(trees, firsts, ends):
+        rows = order[first:end]
         last = level[rows].max()
         bits = refined[rows][level[rows] < last]
         descriptor = _to_bits(bits)
