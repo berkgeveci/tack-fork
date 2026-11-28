@@ -755,14 +755,15 @@ class OctreeRenderer:
             asked = self.divide
             if self.sub is not None and min_step >= min(self.grid["size"]) / (1 << self.divide):
                 asked = -1
-            tack.sync()
+            # The march timed by waiting for its picture alone: tack.sync() waited for
+            # every thread's launches (another thread's long ones too).
             t1 = time.perf_counter()
             tack_march.march(self.tents, starts, dirs, tmins, tmaxs, tack.array(table, tack.vec4()),
                              words, float(lo), float(hi), float(sample_distance),
                              float(min_step), float(unit_distance * self.cell), *self.grid["dims"],
                              *self.grid["origin"], *self.grid["size"], float(0.01 * self.cell),
                              float(jitter), int(w), near, asked, out)
-            tack.sync()
+            out._buffer.synchronize()
             t2 = time.perf_counter()
         self.timings = {"rays_ms": 1000 * (t1 - t0), "march_ms": 1000 * (t2 - t1)}
         return out
