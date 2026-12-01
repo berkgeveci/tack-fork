@@ -352,6 +352,15 @@ class OctreeDataSet:
         self._geometry = None
         self._carried_keys = None
 
+    def with_fields(self, names):
+        """This octree with the fields ``names`` alone: a view that shares its
+        structure and everything derived from it (its geometry, children table,
+        neighbours: made once, for the octree and all its views, on whichever is
+        asked first), its fields and their units its own. What a reader that reads
+        on request hands each consumer."""
+        return _FieldView(self, {n: self.fields[n] for n in names},
+                          {n: u for n, u in self.units.items() if n in names})
+
     # -- what it holds ---------------------------------------------------
 
     @property
@@ -403,12 +412,18 @@ class OctreeDataSet:
         return (f"OctreeDataSet({self.num_trees} trees, {self.num_nodes} nodes, "
                 f"{int(self.is_leaf.sum())} leaves, {self.dimension}D)")
 
+    #: The type ``geometry`` is made in: None for f64 where the device has it (else
+    #: the roots' type). A reader may choose f32 to halve it (48 bytes a node in f64:
+    #: 3.7 GB for 78 million nodes), positions then to f32's precision, ample for
+    #: drawing and cutting an octree a few levels deep.
+    geometry_dtype = None
+
     def geometry(self):
         """Each node's lower corner and sides, relative to ``origin``: two arrays of
-        3-vectors (f64 where the device has it, else the roots' type), from the
-        keys, made once."""
+        3-vectors (in ``geometry_dtype``: by default f64 where the device has it,
+        else the roots' type), from the keys, made once."""
         if self._geometry is None:
-            dtype = _compute_type(self.device, self.roots.dtype)
+            dtype = self.geometry_dtype or _compute_type(self.device, self.roots.dtype)
             root_lo, root_size = _device_root_cells(self.roots, dtype)
             with self.device:
                 corner = tack.empty((self.num_nodes,), tack.vec3(dtype))
@@ -929,3 +944,46 @@ def _root_cells(roots):
     lo = np.stack([m.reshape(-1) for m in mesh_lo[::-1]], axis=1)
     size = np.stack([m.reshape(-1) for m in mesh_size[::-1]], axis=1)
     return lo, size
+
+
+class _FieldView(OctreeDataSet):
+    """An octree's view with fields of its own (``OctreeDataSet.with_fields``): its
+    ``fields`` and ``units`` are its own; every other attribute is its octree's, read
+    there and set there, so what an algorithm derives from the structure and keeps on
+    the octree it was given (``_geometry``, ``_children``, ...) is made once for the
+    octree and its views, not once a view. A copy of a view is a plain octree
+    (``__copy__``), so what a filter sets on its copy stays its own."""
+
+    def __init__(self, base, fields, units):
+        base = base.__dict__.get("_base", base)     # a view of a view: of the octree
+        self.__dict__.update(_base=base, fields=fields, units=units)
+
+    def __getattr__(self, name):
+        base = self.__dict__.get("_base")
+        if base is None:                             # being made (copy, pickle)
+            raise AttributeError(name)
+        return getattr(base, name)
+
+    # The class's own attributes are found before ``__getattr__``: read the octree's.
+    geometry_dtype = property(lambda self: self.__dict__["_base"].geometry_dtype)
+
+    def __copy__(self):
+        # A plain octree: the octree's attributes as they are (its nodes, what it has
+        # derived so far), the view's fields. A filter that copies its input and sets
+        # what it changes on the copy (``octree_filters._with``: other marks) changes
+        # nothing the octree's other views share.
+        out = object.__new__(OctreeDataSet)
+        out.__dict__.update(self.__dict__["_base"].__dict__)
+        out.fields, out.units = dict(self.fields), dict(self.units)
+        return out
+
+    def __deepcopy__(self, memo):
+        import copy
+
+        return copy.deepcopy(self.__copy__(), memo)
+
+    def __setattr__(self, name, value):
+        if name in ("fields", "units"):
+            self.__dict__[name] = value
+        else:
+            setattr(self.__dict__["_base"], name, value)

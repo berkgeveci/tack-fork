@@ -67,3 +67,37 @@ def test_a_simulations_own_pieces_come_back_sorted(name, make, tmp_path):
     _same(back, octree)
     nodes, trees, _ = oio.block_info(path)
     assert not (trees[1:, 0] > trees[:-1, 1]).all()
+
+
+@pytest.mark.parametrize("name,make", CASES, ids=[c[0] for c in CASES])
+def test_the_metadata_tells_each_blocks_box_and_ranges_without_its_nodes(name, make, tmp_path):
+    octree = _with_field(make())
+    octree.fields["t"] = tack.array(octree.fields["s"].numpy() * 2.0)
+    path = tmp_path / "octree.bp"
+    blocks = oio.write_octree(path, octree, blocks=3)
+    meta = oio.read_metadata(path)
+    assert meta["fields"] == list(octree.fields)
+    assert meta["nodes"].sum() == octree.num_nodes and len(meta["nodes"]) == blocks
+    held = meta["nodes"] > 0
+    lo, hi = meta["bounds"][held, :3].min(axis=0), meta["bounds"][held, 3:].max(axis=0)
+    whole = oio.read_octree(path)
+    corner, sides = (np.asarray(a.numpy(), np.float64).reshape(-1, 3) for a in whole.geometry())
+    origin = np.asarray(whole.origin, np.float64)
+    np.testing.assert_allclose(lo, (corner + origin).min(axis=0))
+    np.testing.assert_allclose(hi, (corner + sides + origin).max(axis=0))
+    for b in np.flatnonzero(held):
+        values = oio.read_host(path, blocks=[b], structure=False)["fields"]
+        for f in octree.fields:
+            np.testing.assert_allclose(meta["ranges"][f][b],
+                                       [np.nanmin(values[f]), np.nanmax(values[f])])
+
+
+def test_a_host_read_takes_only_what_is_asked(tmp_path):
+    octree = _with_field(CASES[0][1]())
+    path = tmp_path / "octree.bp"
+    oio.write_octree(path, octree, blocks=2)
+    fields_only = oio.read_host(path, ["s"], structure=False)
+    assert fields_only["structure"] is None and list(fields_only["fields"]) == ["s"]
+    structure_only = oio.read_host(path, ())
+    assert structure_only["fields"] == {}
+    _same(oio.build_octree(structure_only["structure"], fields_only["fields"]), octree)

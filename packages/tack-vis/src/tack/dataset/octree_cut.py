@@ -166,7 +166,9 @@ def _crossed_leaves(octree, n, w):
     d = octree.dimension
     number, table = children(octree)
     leaves = octree.num_nodes - (len(table) >> d)
-    big = float(np.finfo(np.float64).max)
+    # The running extrema's start: infinity, which every precision holds (f64's
+    # maximum, cast to a device without f64, overflowed with a NumPy warning).
+    big = float("inf")
     with octree.device:
         lo, size = octree.geometry()
         frontier = tack.array(np.flatnonzero(octree._level == 0).astype(np.int64))

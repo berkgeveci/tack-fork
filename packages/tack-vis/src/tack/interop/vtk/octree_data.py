@@ -17,6 +17,10 @@ holds.
   ``data_objects.vtkTackDataSet``.
 - ``TackOctreeReader``: an octree ``.bp`` file, or a directory of them (one step a
   file), as a ``vtkTackOctreeDataSet``.
+- ``TackOctreeLazyReader``: the same files, read as the pipeline asks: its
+  information tells every step's pieces (``FIELDS``, ``PIECE_RANGES``, ...), and it
+  reads only the fields the consumers request (``FIELDS_REQUEST``); see "Field
+  requests".
 - ``TackOctreeLimitDepth``, ``TackOctreeExtractBox``, ``TackOctreeThreshold``,
   ``TackOctreeClumps``: Tack's octree filters, octree in, octree out; their
   properties are ``Parameter``s, as the other wrappers'.
@@ -30,9 +34,11 @@ holds.
 
 import os
 import re
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
+from vtkmodules.util import keys as _keys
 from vtkmodules.util.vtkAlgorithm import VTKPythonAlgorithmBase
 from vtkmodules.vtkCommonCore import (
     VTK_DOUBLE,
@@ -50,10 +56,34 @@ from vtkmodules.vtkCommonDataModel import vtkDataObject
 from tack.interop.vtk.algorithms import Parameter
 from tack.interop.vtk.data_objects import vtkPythonDataObject, vtkTackDataSet
 
-__all__ = ["TackOctreeClumps", "TackOctreeContour", "TackOctreeExtractBox",
-           "TackOctreeLimitDepth", "TackOctreePlaneCut", "TackOctreeReader",
-           "TackOctreeThreshold", "available", "octree_volume_mapper",
-           "vtkTackOctreeDataSet"]
+__all__ = [
+    "FIELDS",
+    "FIELDS_REQUEST",
+    "FIELD_ASSOCIATIONS",
+    "PIECE_BOUNDS",
+    "PIECE_NODES",
+    "PIECE_RANGES",
+    "STEP_PIECES",
+    "TackOctreeClumps",
+    "TackOctreeContour",
+    "TackOctreeExtractBox",
+    "TackOctreeLazyReader",
+    "TackOctreeLimitDepth",
+    "TackOctreePlaneCut",
+    "TackOctreeReader",
+    "TackOctreeThreshold",
+    "add_fields",
+    "available",
+    "available_fields",
+    "field_associations",
+    "octree_volume_mapper",
+    "pieces",
+    "request_fields",
+    "request_unavailable",
+    "requested_fields",
+    "takes_requests",
+    "vtkTackOctreeDataSet",
+]
 
 _VTK_TYPE = {"f32": VTK_FLOAT, "f64": VTK_DOUBLE, "i32": VTK_INT, "i64": VTK_LONG_LONG,
              "u8": VTK_UNSIGNED_CHAR, "u32": VTK_UNSIGNED_INT, "u64": VTK_UNSIGNED_LONG_LONG}
@@ -188,7 +218,6 @@ class TackOctreeReader(VTKPythonAlgorithmBase):
         self._files, self._times = [], []
         self._fields = vtkDataArraySelection()
         self._fields.AddObserver("ModifiedEvent", lambda *_: self.Modified())
-        self._read = (None, None)
 
     @property
     def file_name(self):
@@ -203,7 +232,6 @@ class TackOctreeReader(VTKPythonAlgorithmBase):
             self._fields.RemoveAllArrays()
             for name in _field_names(self._files[0]) if self._files else []:
                 self._fields.AddArray(name, True)
-            self._read = (None, None)
             self.Modified()
 
     def SetFileName(self, path):
@@ -247,13 +275,12 @@ class TackOctreeReader(VTKPythonAlgorithmBase):
             step = int(np.argmin(np.abs(np.asarray(self._times) - t)))
         names = [self._fields.GetArrayName(i) for i in range(self._fields.GetNumberOfArrays())
                  if self._fields.GetArraySetting(i)]
-        key = (step, tuple(names))
-        if self._read[0] != key:
-            dataset = octree_io.read_octree(self._files[step], fields=names,
-                                            device=tack.get_default_device())
-            self._read = (key, dataset)
+        # Read whenever VTK executes the reader; nothing kept besides the output, which
+        # VTK initializes (its dataset dropped) before executing: the step read before
+        # is not held while the next is read.
         output = vtkTackOctreeDataSet.GetData(outInfo)
-        output.dataset = self._read[1]
+        output.dataset = octree_io.read_octree(self._files[step], fields=names,
+                                               device=tack.get_default_device())
         if len(self._times) > 1:
             output.GetInformation().Set(vtkDataObject.DATA_TIME_STEP(), self._times[step])
         return 1
@@ -262,8 +289,412 @@ class TackOctreeReader(VTKPythonAlgorithmBase):
 # -- filters --------------------------------------------------------------------------------
 
 
+# -- field requests -------------------------------------------------------------------------
+#
+# Information keys after the pipeline primer's (berkgeveci.github.io, 2014, parts 2 and
+# 3), so that a reader reads only the fields its consumers draw or compute with. They
+# need VTK's vector request and meta-data key types (VTK branch ``request-keys``):
+#
+# - Downstream, in RequestInformation: meta-data keys, which VTK's pipeline copies
+#   from each input to each output by itself. ``FIELDS`` names the fields the reader
+#   can give, ``FIELD_ASSOCIATIONS`` where each will be in this output ("cell" in the
+#   octree; a filter that moves them rewrites it in its RequestInformation, as the
+#   contour does to "point"); per piece (block) of every step, in step order: ``STEP_PIECES`` (the
+#   pieces of each step), ``PIECE_NODES``, ``PIECE_BOUNDS`` (six a piece, world
+#   coordinates) and ``PIECE_RANGES`` (two a field a piece, in the order of
+#   ``FIELDS``; NaN for an empty piece). What a consumer can ask for, before anything
+#   is read.
+# - Upstream, in RequestUpdateExtent: ``FIELDS_REQUEST``, a string vector request key,
+#   which VTK copies from each output to each input by itself and stores with the
+#   data it produced: a request that differs runs the algorithm again, the same one
+#   does not. A consumer sets it on its input's information (the producer's output
+#   information) before updating (``request_fields``); a filter that needs a field
+#   adds it to the request in its own RequestUpdateExtent (``add_fields``), after VTK
+#   copied the request from its output. Names are sorted, so the same set is the same
+#   request; no field is no key.
+
+_HAS_REQUEST_KEYS = hasattr(_keys, "StringVectorRequestKey")
+if _HAS_REQUEST_KEYS:
+    FIELDS = _keys.MakeKey(_keys.StringVectorMetaDataKey, "FIELDS", "TackFields")
+    FIELD_ASSOCIATIONS = _keys.MakeKey(_keys.StringVectorMetaDataKey, "FIELD_ASSOCIATIONS",
+                                       "TackFields")
+    STEP_PIECES = _keys.MakeKey(_keys.IntegerVectorMetaDataKey, "STEP_PIECES", "TackFields")
+    PIECE_NODES = _keys.MakeKey(_keys.IntegerVectorMetaDataKey, "PIECE_NODES", "TackFields")
+    PIECE_BOUNDS = _keys.MakeKey(_keys.DoubleVectorMetaDataKey, "PIECE_BOUNDS", "TackFields")
+    PIECE_RANGES = _keys.MakeKey(_keys.DoubleVectorMetaDataKey, "PIECE_RANGES", "TackFields")
+    FIELDS_REQUEST = _keys.MakeKey(_keys.StringVectorRequestKey, "FIELDS_REQUEST", "TackFields")
+else:
+    FIELDS = FIELD_ASSOCIATIONS = STEP_PIECES = PIECE_NODES = PIECE_BOUNDS = None
+    PIECE_RANGES = FIELDS_REQUEST = None
+
+
+def step_index(times, time):
+    """The step a time shows: the last at or before it, else the first (VTK readers'
+    convention, and the app's stand-in's). One lookup for the read, the ranges and
+    the bounds, so that one summary never describes two steps."""
+    times = np.asarray(times, np.float64)
+    if time is None or not len(times):
+        return 0
+    return max(int(np.searchsorted(times, float(time), side="right")) - 1, 0)
+
+
+def request_unavailable():
+    """None when this VTK has the key types field requests need, else why not."""
+    if _HAS_REQUEST_KEYS:
+        return None
+    return "this VTK has no vector request and meta-data keys (VTK branch request-keys)"
+
+
+def _strings(info, key):
+    return [key.Get(info, i) for i in range(key.Length(info))]
+
+
+def request_fields(info, names):
+    """Ask through pipeline information ``info`` (an output's) for the fields
+    ``names`` (none: no request)."""
+    info.Remove(FIELDS_REQUEST)
+    for name in sorted({str(n) for n in names if n}):
+        FIELDS_REQUEST.Append(info, name)
+
+
+def requested_fields(info):
+    """The fields asked for through ``info``: a sorted tuple, empty when nothing was
+    asked."""
+    if info is None or FIELDS_REQUEST is None or not info.Has(FIELDS_REQUEST):
+        return ()
+    return tuple(_strings(info, FIELDS_REQUEST))
+
+
+def add_fields(outInfo, inInfo, names):
+    """In a filter's RequestUpdateExtent: ask its input (``inInfo``) for what its
+    output was asked for (``outInfo``) and ``names`` too."""
+    request_fields(inInfo, (*requested_fields(outInfo), *names))
+
+
+def field_associations(info):
+    """Where each field the meta-data in ``info`` names will be in that output:
+    ``{name: "cell" | "point"}`` ("cell" where it does not say)."""
+    if not takes_requests(info):
+        return {}
+    names = _strings(info, FIELDS)
+    told = _strings(info, FIELD_ASSOCIATIONS) if info.Has(FIELD_ASSOCIATIONS) else []
+    return {n: (told[i] if i < len(told) else "cell") for i, n in enumerate(names)}
+
+
+def _tell_associations(info, association):
+    """Say on output information ``info`` that every field it names is at
+    ``association``: in a filter's RequestInformation, after VTK copied the input's."""
+    if not takes_requests(info):
+        return
+    info.Remove(FIELD_ASSOCIATIONS)
+    for _ in _strings(info, FIELDS):
+        FIELD_ASSOCIATIONS.Append(info, association)
+
+
+def takes_requests(info):
+    """Whether the producer of the output ``info`` describes takes field requests
+    (its meta-data names its fields)."""
+    return info is not None and FIELDS is not None and info.Has(FIELDS)
+
+
+def pieces(info):
+    """The per-piece meta-data in ``info``, as host arrays: ``{"fields": names,
+    "time": (pieces,), "nodes": (pieces,), "bounds": (pieces, 6), "ranges": {name:
+    (pieces, 2)}}`` over every step; None when ``info`` has none."""
+    from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline as SDDP
+
+    if not takes_requests(info):
+        return None
+    names = _strings(info, FIELDS)
+    per_step = np.asarray(info.Get(STEP_PIECES), np.int64)
+    times = (np.asarray(info.Get(SDDP.TIME_STEPS()), np.float64)
+             if info.Has(SDDP.TIME_STEPS()) else np.zeros(len(per_step)))
+    ranges = np.asarray(info.Get(PIECE_RANGES), np.float64).reshape(-1, max(len(names), 1), 2)
+    return {"fields": names, "time": np.repeat(times[:len(per_step)], per_step),
+            "nodes": np.asarray(info.Get(PIECE_NODES), np.int64),
+            "bounds": np.asarray(info.Get(PIECE_BOUNDS), np.float64).reshape(-1, 6),
+            "ranges": {name: ranges[:, f] for f, name in enumerate(names)}}
+
+
+def available_fields(info, time=None):
+    """The fields the meta-data in ``info`` names: ``{name: [min, max]}`` over the
+    pieces of the step at ``time`` (the nearest step; every step when None), or None
+    when ``info`` has none."""
+    found = pieces(info)
+    if found is None:
+        return None
+    rows = np.ones(len(found["time"]), bool)
+    if time is not None and len(rows):
+        steps = np.unique(found["time"])
+        rows = found["time"] == steps[step_index(steps, time)]
+    out = {}
+    for name in found["fields"]:
+        r = found["ranges"][name][rows]
+        r = r[~np.isnan(r).any(axis=1)]
+        out[name] = [float(r[:, 0].min()), float(r[:, 1].max())] if len(r) else [0.0, 0.0]
+    return out
+
+
+def _host_bytes(entry):
+    """The bytes of a kept step's host arrays."""
+    arrays = list(entry["fields"].values())
+    if entry["structure"] is not None:
+        arrays += [v for v in entry["structure"].values() if isinstance(v, np.ndarray)]
+        arrays += list(entry["structure"]["axes"])
+    return int(sum(a.nbytes for a in arrays))
+
+
+def _tell_pieces(info, files):
+    """Set the per-piece meta-data of the steps ``files`` on output information
+    ``info``, read from the files' block meta-data (``octree_io.read_metadata``)."""
+    from tack.dataset import octree_io
+
+    steps = [octree_io.read_metadata(f) for f in files]
+    names = list(dict.fromkeys(n for m in steps for n in m["fields"]))
+    count = [len(m["nodes"]) for m in steps]
+    for name in names:
+        FIELDS.Append(info, name)
+        FIELD_ASSOCIATIONS.Append(info, "cell")
+    info.Set(STEP_PIECES, count, len(count))
+    nodes = np.concatenate([m["nodes"] for m in steps]).astype(int)
+    info.Set(PIECE_NODES, nodes.tolist(), len(nodes))
+    bounds = np.concatenate([m["bounds"] for m in steps]).reshape(-1)
+    info.Set(PIECE_BOUNDS, bounds.tolist(), len(bounds))
+    ranges = np.stack([np.concatenate([m["ranges"].get(name, np.full((len(m["nodes"]), 2), np.nan))
+                                       for m in steps]) for name in names], axis=1).reshape(-1)
+    info.Set(PIECE_RANGES, ranges.tolist(), len(ranges))
+
+
+class TackOctreeLazyReader(VTKPythonAlgorithmBase):
+    """The files ``TackOctreeReader`` reads, read as the pipeline asks (see "Field
+    requests"): ``file_name`` reads the steps' block meta-data only, which
+    RequestInformation tells (``FIELDS``, ``PIECE_RANGES``, ...); RequestData reads the fields
+    the consumers requested (``FIELDS_REQUEST``) and nothing more. Without a
+    request, or with one of no field, the output holds no octree: nothing is read
+    but the metadata.
+
+    What it reads it keeps, up to ``cache_bytes`` (4 GiB by default; 0 keeps
+    nothing): each step's structure and each field read of it, as host arrays, the
+    least recently used step dropped first. A request reads only what is not kept, in
+    one pass over the file, so a second field asked for reads that field alone and a
+    step read before is not read again. The step's octree stays on the device with
+    every field put there for it; each output is a view of it with the fields its
+    request names, so branches asking for different fields each get theirs, the
+    reader executing for each request at the cost of the fields' upload alone. Its
+    octrees' geometry is made in f32 (``OctreeDataSet.geometry_dtype``), half f64's.
+    ``release()`` drops what is kept, as a changed ``file_name`` does."""
+
+    #: The bytes kept by default: a few steps of the Deep Water Impact preview (a step's
+    #: structure about 0.5 GB, a field about 0.1 GB).
+    DEFAULT_CACHE_BYTES = 4 << 30
+
+    #: It answers field requests.
+    takes_field_requests = True
+
+    def __init__(self):
+        VTKPythonAlgorithmBase.__init__(self, nInputPorts=0, nOutputPorts=1,
+                                        outputType="vtkTackOctreeDataSet")
+        self._file_name = None
+        self._files, self._times = [], []
+        self._told = None           # the steps' meta-data, an information object
+        self._cache_bytes = self.DEFAULT_CACHE_BYTES
+        # file -> {"structure": dict or None, "fields": {name: array}}, least recently
+        # used first; and what it holds in bytes.
+        self._kept = OrderedDict()
+        self._kept_bytes = 0
+        # The step on the device: (file, the octree with every field put there for it,
+        # its views by field names), the views the outputs; a new step replaces it. The
+        # same request gets the same view back, so a consumer that keeps work by its
+        # input (a volume's renderer) keeps it while the reader executes for others.
+        self._on_device = None
+        #: What the last read took from the file: ``(fields, structure)``.
+        self.last_read = None
+
+    @property
+    def file_name(self):
+        return self._file_name
+
+    @file_name.setter
+    def file_name(self, path):
+        path = os.path.expanduser(str(path)) if path else None
+        if path != self._file_name:
+            self._file_name = path
+            self._files, self._times = _steps_of(path) if path else ([], [])
+            self._told = None
+            self.release()
+            self.Modified()
+
+    def SetFileName(self, path):
+        self.file_name = path
+
+    @property
+    def cache_bytes(self):
+        """The most bytes kept of what was read (0: nothing kept)."""
+        return self._cache_bytes
+
+    @cache_bytes.setter
+    def cache_bytes(self, value):
+        self._cache_bytes = max(int(value), 0)
+        self._evict()
+
+    @property
+    def cached_bytes(self):
+        """The bytes kept now."""
+        return self._kept_bytes
+
+    def release_device(self):
+        """Drop the step's octree on the device (its views go with the outputs that
+        hold them); what is kept on the host stays, so the next request builds it again
+        without reading. An application's memory budget calls it before another step
+        that would not fit beside this one."""
+        self._on_device = None
+
+    def release(self):
+        """Drop what is kept of what was read, on the host and on the device."""
+        self._kept.clear()
+        self._kept_bytes = 0
+        self._on_device = None
+
+    @property
+    def times(self):
+        return list(self._times)
+
+    def RequestDataObject(self, request, inInfo, outInfo):
+        return _octree_output(outInfo)
+
+    def RequestInformation(self, request, inInfo, outInfo):
+        from vtkmodules.vtkCommonCore import vtkInformation
+        from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline as SDDP
+
+        if request_unavailable():
+            raise RuntimeError(f"TackOctreeLazyReader: {request_unavailable()}")
+        info = outInfo.GetInformationObject(0)
+        info.Remove(SDDP.TIME_STEPS())
+        info.Remove(SDDP.TIME_RANGE())
+        for key in (FIELDS, FIELD_ASSOCIATIONS, STEP_PIECES, PIECE_NODES, PIECE_BOUNDS,
+                    PIECE_RANGES):
+            info.Remove(key)
+        if len(self._times) > 1:
+            info.Set(SDDP.TIME_STEPS(), self._times, len(self._times))
+            info.Set(SDDP.TIME_RANGE(), [self._times[0], self._times[-1]], 2)
+        if self._files:
+            if self._told is None:      # read once a file name
+                self._told = vtkInformation()
+                _tell_pieces(self._told, self._files)
+            for key in (FIELDS, FIELD_ASSOCIATIONS, STEP_PIECES, PIECE_NODES, PIECE_BOUNDS,
+                        PIECE_RANGES):
+                info.CopyEntry(self._told, key)
+        return 1
+
+    def _host_arrays(self, path, names):
+        """The step's structure and the fields ``names``: what is kept, and the rest
+        read in one pass over the file (and kept, within ``cache_bytes``)."""
+        from tack.dataset import octree_io
+
+        key = str(path)
+        entry = self._kept.pop(key, None) or {"structure": None, "fields": {}}
+        missing = [n for n in names if n not in entry["fields"]]
+        need_structure = entry["structure"] is None
+        if missing or need_structure:
+            got = octree_io.read_host(path, missing, structure=need_structure)
+            self.last_read = (tuple(missing), need_structure)
+            if need_structure:
+                entry["structure"] = got["structure"]
+            entry["fields"].update(got["fields"])
+        else:
+            self.last_read = ((), False)
+        out = {"structure": entry["structure"],
+               "fields": {n: entry["fields"][n] for n in names}}
+        self._kept_bytes -= entry.get("bytes", 0)
+        entry["bytes"] = _host_bytes(entry)
+        self._kept[key] = entry               # the most recently used
+        self._kept_bytes += entry["bytes"]
+        self._evict(keep=key)
+        return out
+
+    def _octree_with(self, path, names):
+        """The step's octree on the device with (at least) the fields ``names``: the one
+        kept there, the fields it lacks added (uploaded), or made of the host arrays.
+        A request for other fields of the step shown so costs their upload alone, not
+        the octree again: a reader feeding branches that ask for different fields
+        executes for each, cheaply."""
+        import tack
+        from tack.dataset import octree_io
+
+        key = str(path)
+        kept = self._on_device[1] if self._on_device and self._on_device[0] == key else None
+        if kept is not None:
+            missing = [n for n in names if n not in kept.fields]
+            if not missing:
+                return kept
+            host = self._host_arrays(path, missing)
+            if octree_io.add_fields(kept, host["structure"], host["fields"]):
+                return kept
+            names = sorted({*kept.fields, *names})     # nodes reordered: made again
+        host = self._host_arrays(path, names)
+        octree = octree_io.build_octree(host["structure"], host["fields"],
+                                        device=tack.get_default_device())
+        # Its geometry (made by a cut or a contour, shared by every view) in f32: half
+        # the memory of f64's, 1.9 GB rather than 3.7 for the preview's largest step.
+        octree.geometry_dtype = tack.f32
+        self._on_device = (key, octree, {}) if self._cache_bytes else None
+        return octree
+
+    def _view_of(self, path, names):
+        """The view of the step's octree with the fields ``names``: the one made for
+        them before, while the step's octree is the same, else a new one."""
+        octree = self._octree_with(path, names)
+        views = self._on_device[2] if self._on_device and self._on_device[1] is octree else {}
+        view = views.get(tuple(names))
+        if view is None:
+            view = views[tuple(names)] = self._view(octree, names)
+        return view
+
+    @staticmethod
+    def _view(octree, names):
+        """``octree`` with the fields ``names`` alone (``OctreeDataSet.with_fields``):
+        sharing its structure and what is derived from it, made once for all views."""
+        return octree.with_fields(names)
+
+    def _evict(self, keep=None):
+        """Drop the least recently used steps until what is kept fits ``cache_bytes``
+        (``keep``, the step being read, last: dropped too if it alone does not fit)."""
+        for key in list(self._kept):
+            if self._kept_bytes <= self._cache_bytes:
+                break
+            if key != keep:
+                self._kept_bytes -= self._kept.pop(key)["bytes"]
+        if self._kept_bytes > self._cache_bytes and keep in self._kept:
+            self._kept_bytes -= self._kept.pop(keep)["bytes"]
+
+    def RequestData(self, request, inInfo, outInfo):
+        from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline as SDDP
+
+
+        if not self._files:
+            raise RuntimeError("TackOctreeLazyReader: no file name")
+        info = outInfo.GetInformationObject(0)
+        step = 0
+        if info.Has(SDDP.UPDATE_TIME_STEP()) and len(self._times) > 1:
+            step = step_index(self._times, info.Get(SDDP.UPDATE_TIME_STEP()))
+        output = vtkTackOctreeDataSet.GetData(outInfo)
+        # The fields asked for that the file has: a name it does not have (an array a
+        # filter downstream makes, say) is not this reader's to give. None asked: the
+        # octree alone, its geometry (a surface drawn in one color still needs it;
+        # nothing executes this reader for an output nobody shows).
+        known = available_fields(info) or {}
+        names = [n for n in requested_fields(info) if n in known]
+        output.dataset = self._view_of(self._files[step], names)
+        if len(self._times) > 1:
+            output.GetInformation().Set(vtkDataObject.DATA_TIME_STEP(), self._times[step])
+        return 1
+
+
 class _OctreeFilter(VTKPythonAlgorithmBase):
     """An octree in, an octree out (``compute``)."""
+
+    #: It takes part in field requests: passes them on and adds the fields it needs.
+    takes_field_requests = True
 
     def __init__(self, **parameters):
         VTKPythonAlgorithmBase.__init__(self, nInputPorts=1,
@@ -275,12 +706,40 @@ class _OctreeFilter(VTKPythonAlgorithmBase):
     def RequestDataObject(self, request, inInfo, outInfo):
         return _octree_output(outInfo)
 
+    def RequestUpdateExtent(self, request, inInfo, outInfo):
+        _request_own_fields(self, inInfo, outInfo)
+        return 1
+
     def RequestData(self, request, inInfo, outInfo):
         source = vtkTackOctreeDataSet.GetData(inInfo[0])
+        if _waits_for_a_field(self, inInfo):
+            vtkTackOctreeDataSet.GetData(outInfo).dataset = None
+            return 1
         if source is None or source.dataset is None:
             raise RuntimeError(f"{type(self).__name__}: the input holds no octree")
         vtkTackOctreeDataSet.GetData(outInfo).dataset = self.compute(source.dataset)
         return 1
+
+
+def _request_own_fields(algorithm, inInfo, outInfo):
+    """A filter's RequestUpdateExtent: where its input takes field requests, ask for
+    what its output was asked for and the filter's own ``field``. A filter without a
+    field asks for none (and gives nothing, ``_waits_for_a_field``): nothing is read or
+    computed until one is chosen."""
+    upstream = inInfo[0].GetInformationObject(0)
+    if not takes_requests(upstream):
+        return
+    names = [algorithm.field] if getattr(algorithm, "field", None) else []
+    add_fields(outInfo.GetInformationObject(0), upstream, names)
+
+
+def _waits_for_a_field(algorithm, inInfo):
+    """Whether ``algorithm`` computes with a ``field`` it has not been given, on an
+    input that reads only the fields asked of it: then its output is empty (no field
+    is chosen for it, the first or any other, which would be read)."""
+    if not hasattr(type(algorithm), "field") or algorithm.field:
+        return False
+    return takes_requests(inInfo[0].GetInformationObject(0))
 
 
 class TackOctreeLimitDepth(_OctreeFilter):
@@ -325,7 +784,12 @@ class TackOctreeThreshold(_OctreeFilter):
     """The leaves whose ``field`` is outside ``[lower, upper]`` hidden
     (``octree_filters.threshold``): the volume draws only the rest."""
 
-    field = Parameter(None, "the cell field (the octree's first by default)")
+    FIELDS = ("field",)
+    OPTIONAL_FIELDS = ("field",)
+    FIELD_ATTRIBUTES = {"field": "cell"}
+    PARAMETER_RANGES = {"lower": ("field", "field"), "upper": ("field", "field")}
+    field = Parameter(None, "the cell field (none: the octree's first; on a reader that "
+                             "reads on request, nothing computed until one is chosen)")
     lower = Parameter(0.0, "the least value kept")
     upper = Parameter(1.0, "the greatest value kept")
 
@@ -341,7 +805,12 @@ class TackOctreeClumps(_OctreeFilter):
     (through the faces between them), as a field ``clump``: each piece's number
     from 0, -1 elsewhere (``octree_clumps.clumps``)."""
 
-    field = Parameter(None, "the cell field (the octree's first by default)")
+    FIELDS = ("field",)
+    OPTIONAL_FIELDS = ("field",)
+    FIELD_ATTRIBUTES = {"field": "cell"}
+    PARAMETER_RANGES = {"lower": ("field", "field"), "upper": ("field", "field")}
+    field = Parameter(None, "the cell field (none: the octree's first; on a reader that "
+                             "reads on request, nothing computed until one is chosen)")
     lower = Parameter(0.0, "the least value of a clump")
     upper = Parameter(1.0, "the greatest value of a clump")
 
@@ -356,6 +825,9 @@ class _OctreeToSurface(VTKPythonAlgorithmBase):
     """An octree in, a surface out (``compute`` gives a Tack ``DataSet``), as a
     ``vtkUnstructuredGrid``."""
 
+    #: It takes part in field requests: passes them on and adds the fields it needs.
+    takes_field_requests = True
+
     def __init__(self, **parameters):
         VTKPythonAlgorithmBase.__init__(self, nInputPorts=1,
                                         inputType="vtkTackOctreeDataSet", nOutputPorts=1,
@@ -363,12 +835,19 @@ class _OctreeToSurface(VTKPythonAlgorithmBase):
         for name, value in parameters.items():
             setattr(self, name, value)
 
+    def RequestUpdateExtent(self, request, inInfo, outInfo):
+        _request_own_fields(self, inInfo, outInfo)
+        return 1
+
     def RequestData(self, request, inInfo, outInfo):
         from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid
 
         from tack.interop.vtk import dataset_to_vtk
 
         source = vtkTackOctreeDataSet.GetData(inInfo[0])
+        if _waits_for_a_field(self, inInfo):
+            vtkUnstructuredGrid.GetData(outInfo).Initialize()
+            return 1
         if source is None or source.dataset is None:
             raise RuntimeError(f"{type(self).__name__}: the input holds no octree")
         made = dataset_to_vtk(self.compute(source.dataset))
@@ -379,11 +858,24 @@ class _OctreeToSurface(VTKPythonAlgorithmBase):
 class TackOctreeContour(_OctreeToSurface):
     """The surface where the cell field ``field`` is ``value``
     (``octree_contour.contour``: from the dual cells it crosses alone), its points
-    carrying the field. The field's ranges are kept for the input, so another
-    value costs only the surface."""
+    carrying the octree's scalar fields, interpolated along the dual edges (in 3D):
+    on a reader that reads on request, those asked for (the field to color by). The
+    field's ranges are kept for the input, so another value costs only the
+    surface."""
 
-    field = Parameter(None, "the cell field (the octree's first by default)")
+    FIELDS = ("field",)
+    OPTIONAL_FIELDS = ("field",)
+    FIELD_ATTRIBUTES = {"field": "cell"}
+    PARAMETER_RANGES = {"value": ("field", "field")}
+    field = Parameter(None, "the cell field (none: the octree's first; on a reader that "
+                             "reads on request, nothing computed until one is chosen)")
     value = Parameter(0.5, "the value of the surface")
+
+    def RequestInformation(self, request, inInfo, outInfo):
+        # The fields go to the surface's points (interpolated): said downstream, so a
+        # consumer asks for them as point fields.
+        _tell_associations(outInfo.GetInformationObject(0), "point")
+        return 1
 
     def compute(self, octree):
         from tack.dataset import octree_contour
@@ -420,6 +912,8 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
     (the representation sets it), through the volume property's transfer functions.
     For ``vtkVolumeRepresentation.SetMapperDelegate``. ``amr_volume``: the AMR volume
     work's tools (``tack_march``, ``tack_composite``), by default ``TACK_AMR_VOLUME``.
+    What the mapper does (moving pictures, ``progressive`` still frames) is
+    ``volume_mapper``'s.
 
     The volume property's opacity unit distance is counted in the octree's finest
     cells (VTK's default, 1, is one).
@@ -429,220 +923,45 @@ def octree_volume_mapper(amr_volume=None, **renderer_options):
     ``vtkPiecewiseFunction``) and blended with the first by their opacities at
     each sample: two volumes that overlap, drawn as one (the Deep Water Impact
     tools' ``two_fields.TwoFields``, found beside ``amr_volume`` or at
-    ``TACK_TWO_FIELDS``). While the camera moves (the window's desired
-    update rate at least 1) the picture is half the size, with longer steps.
-
-    ``progressive`` (off by default) draws a still frame a part a render: each render
-    marches bands of rows (``1 / bands`` of the picture each) until ``part_ms`` have
-    passed, and shows the rows done and the last
-    moving picture, scaled up, for the rest, and sets ``pending`` while rows are
-    left. An application renders again while ``pending`` (on a later turn of its
-    event loop, so that a press can come first: the next render is then a moving
-    one, which gives the still frame up). A finished still frame is kept: drawn
-    again for the same view, data and functions, it costs no march."""
-    import time
-
-    from vtkmodules.util.vtkWebGPUVolumeMapper import VTKPythonWebGPUVolumeMapperBase
-    from vtkmodules.vtkCommonCore import vtkFloatArray
-
+    ``TACK_TWO_FIELDS``)."""
     from tack.dataset import octree_volume
+    from tack.interop.vtk.volume_mapper import volume_mapper_class
 
     amr_volume = amr_volume or os.environ.get("TACK_AMR_VOLUME")
     if not amr_volume:
         raise RuntimeError("octree_volume_mapper: give amr_volume or set TACK_AMR_VOLUME "
                            "(the AMR volume work's tools: tack_march, tack_composite)")
-    options = {"blend": 2, "macrocells": 256, "divide": 2, "balanced": 1, **renderer_options}
+    # ``chunk``: the corner values made 2 M nodes a launch, each waited for. In one
+    # launch, 78 M nodes held the GPU 2 s in one command buffer, which macOS kills
+    # ("Impacting Interactivity") when the display needs the GPU meanwhile.
+    options = {"blend": 2, "macrocells": 256, "divide": 2, "balanced": 1, "chunk": 2_000_000,
+               **renderer_options}
 
-    class TackOctreeVolumeMapper(VTKPythonWebGPUVolumeMapperBase):
-        def __init__(self):
-            VTKPythonWebGPUVolumeMapperBase.__init__(self)
-            #: Still frames in bands of rows (see octree_volume_mapper).
-            self.progressive = False
-            self.bands = 32
-            self.part_ms = 80.0
-            #: Whether a progressive still frame has rows left.
-            self.pending = False
-            self._still = None                 # (key, picture bottom row first, rows done)
-            self.tack = None
-            self._made = None
-            self._table = (None, None, None, None)
-            self._image = None
-            self.sample_distance = 0.5
-            self.interactive_sample_distance = 1.0
-            self.interactive_steps = 400
-            self.interactive_scale = 0.5
-            self.table_size = 256
-            #: A second field drawn in the same march, and its transfer functions.
-            self.second_array = None
-            self.second_functions = None
-            self._second = (None, None)
-            #: The last frame's parts, in ms.
-            self.timings = {}
+    class TackOctreeVolumeMapper(volume_mapper_class()):
+        data_type = vtkTackOctreeDataSet
+        #: What ``make_renderer`` takes besides the data, for the renderers kept with it.
+        renderer_options = options
 
-        def _renderer(self):
-            data = self.GetInputDataObject(0, 0)
-            if not isinstance(data, vtkTackOctreeDataSet) or data.dataset is None:
-                return None
-            fields = list(data.dataset.fields)
-            name = self.GetArrayName() or (fields[0] if fields else None)
-            if name not in fields:
-                return None
-            second = self.second_array if self.second_array in fields else None
-            if second == name:
-                second = None
-            key = (id(data.dataset), name, second)
-            if self._made != key:
-                if second is None:
-                    self.tack = octree_volume.OctreeRenderer(data.dataset, name, amr_volume,
-                                                             **options)
-                else:
-                    self.tack = _two_fields()(data.dataset, name, second, amr_volume,
-                                              macrocells=options["macrocells"])
-                self._made = key
-                self._table = (None, None, None, None)
-                self._second = (None, None)
-            return self.tack
+        def fields_of(self, dataset):
+            return list(dataset.fields)
 
-        def _second_table(self):
-            """The second field's ``(table, lo, hi)``, from ``second_functions``."""
-            color, opacity = self.second_functions
-            key = (color.GetMTime(), opacity.GetMTime(), self.table_size, self._made)
-            if self._second[0] != key:
-                lo = min(color.GetRange()[0], opacity.GetRange()[0])
-                hi = max(color.GetRange()[1], opacity.GetRange()[1])
-                table = self.tack.table(color, opacity, lo, hi, self.table_size)
-                self._second = (key, (table, lo, hi))
-            return self._second[1]
-
-        def _functions(self, volume):
-            prop = volume.GetProperty()
-            color, opacity = prop.GetRGBTransferFunction(0), prop.GetScalarOpacity(0)
-            key = (color.GetMTime(), opacity.GetMTime(), self.table_size, self._made)
-            if self._table[0] != key:
-                lo = min(color.GetRange()[0], opacity.GetRange()[0])
-                hi = max(color.GetRange()[1], opacity.GetRange()[1])
-                self._table = (key, self.tack.table(color, opacity, lo, hi, self.table_size),
-                               lo, hi)
-            return self._table[1:]
-
-        def RenderImage(self, renderer, volume):
-            t0 = time.perf_counter()
-            if self._renderer() is None:
-                return
-            w, h = self.GetDepthSize()
-            depth = None
-            if w > 0:
-                depth = np.asarray(self.GetDepth()).reshape(h, w)[::-1]       # top row first
-            else:
-                w, h = renderer.GetSize()
-            table, lo, hi = self._functions(volume)
-            if self._made[2] is not None:
-                if self.second_functions is None:
-                    return
-                self.tack.second = self._second_table()
-            unit = volume.GetProperty().GetScalarOpacityUnitDistance(0)   # finest cells
-            moving = renderer.GetRenderWindow().GetDesiredUpdateRate() >= 1.0
-            draw = {"sample_distance": self.sample_distance}
-            size = (w, h)
-            if moving:
-                b = self.tack.bounds
-                diagonal = float(np.linalg.norm([b[1] - b[0], b[3] - b[2], b[5] - b[4]]))
-                draw = {"sample_distance": self.interactive_sample_distance,
-                        "min_step": diagonal / self.interactive_steps, "jitter": 1.0}
-                step = max(round(1.0 / self.interactive_scale), 1)
-                if step > 1 and depth is not None:
-                    depth = depth[::step, ::step]
-                    size = (depth.shape[1], depth.shape[0])
-                elif step > 1:
-                    size = (max(w // step, 1), max(h // step, 1))
-            camera = renderer.GetActiveCamera()
-            if self.progressive and not moving:
-                self._band(camera, w, h, table, lo, hi, depth, unit, draw, t0)
-                return
-            self.pending, self._still = False, None
-            picture = self.tack.render(camera, size, table, lo, hi, depth,
-                                       unit_distance=unit, aspect=w / h, **draw)
-            # VTK's rows start at the bottom. The array is kept until the next frame.
-            self._image = np.ascontiguousarray(picture[::-1]).reshape(-1, 4)
-            self._image_size = size
-            self.SetImage(vtkFloatArray(self._image), size[0], size[1])
-            self.timings = {"march_ms": self.tack.timings.get("march_ms"),
-                            "render_image_ms": 1000 * (time.perf_counter() - t0),
-                            "size": size, "moving": moving}
-
-        def _band(self, camera, w, h, table, lo, hi, depth, unit, draw, t0):
-            """The next band of a progressive still frame (see octree_volume_mapper)."""
-            m = camera.GetCompositeProjectionTransformMatrix(w / h, 0, 1)
-            key = (tuple(m.GetElement(i, j) for i in range(4) for j in range(4)), w, h,
-                   self._made, self._table[0], self._second[0], unit,
-                   None if depth is None else float(depth.sum()))
-            if self._still is None or self._still[0] != key:
-                self._still = (key, self._base(w, h), 0)
-            key, picture, done = self._still
-            march_ms = 0.0
-            # Small bands until the part's time is up: a row costs what the volume
-            # behind it does (empty sky next to nothing, the plume ten times more),
-            # so the time is measured, not predicted.
-            rows = max(-(-h // max(self.bands, 1)), 16)
-            start = time.perf_counter()
-            while done < h and 1000 * (time.perf_counter() - start) < self.part_ms:
-                end = min(h, done + rows)
-                band = self.tack.render(_Band(camera, done, end, h), (w, end - done), table,
-                                        lo, hi, None if depth is None else depth[done:end],
-                                        unit_distance=unit, aspect=w / h, **draw)
-                march_ms += self.tack.timings.get("march_ms", 0.0)
-                picture[h - end:h - done] = band[::-1]       # VTK's rows: bottom first
-                done = end
-            self._still = (key, picture, done)
-            self.pending = done < h
-            self._image, self._image_size = picture.reshape(-1, 4), (w, h)
-            self.SetImage(vtkFloatArray(self._image), w, h)
-            self.timings = {"march_ms": march_ms,
-                            "render_image_ms": 1000 * (time.perf_counter() - t0),
-                            "size": (w, h), "moving": False, "rows": (done, h)}
-
-        def _base(self, w, h):
-            """What a progressive still frame starts from: the last picture (a moving
-            one, mostly), scaled to ``w`` by ``h``, bottom row first; else nothing."""
-            if self._image is None:
-                return np.zeros((h, w, 4), np.float32)
-            sw, sh = self._image_size
-            last = self._image.reshape(sh, sw, 4)
-            rows = (np.arange(h) * sh) // h
-            cols = (np.arange(w) * sw) // w
-            return np.ascontiguousarray(last[rows][:, cols], np.float32)
-
-    class _Band:
-        """A camera that sees rows ``first`` to ``end`` (from the top) of what
-        ``camera`` sees in a picture ``rows`` high: its projection narrowed to them,
-        so a march of a picture ``end - first`` rows high draws just those rows."""
-
-        def __init__(self, camera, first, end, rows):
-            self.camera, self.first, self.end, self.rows = camera, first, end, rows
-
-        def GetCompositeProjectionTransformMatrix(self, aspect, near, far):
-            from vtkmodules.vtkCommonMath import vtkMatrix4x4
-
-            m = self.camera.GetCompositeProjectionTransformMatrix(aspect, near, far)
-            # The band's y in [-1, 1] is the full picture's y in [bottom, top].
-            scale = (self.end - self.first) / self.rows
-            centre = 1.0 - (self.first + self.end) / self.rows
-            narrow = vtkMatrix4x4()
-            narrow.SetElement(1, 1, 1.0 / scale)
-            narrow.SetElement(1, 3, -centre / scale)
-            out = vtkMatrix4x4()
-            vtkMatrix4x4.Multiply4x4(narrow, m, out)
-            return out
-
-    def _two_fields():
-        import sys
-
-        found = os.environ.get("TACK_TWO_FIELDS") or os.path.dirname(os.path.abspath(amr_volume))
-        for path in (amr_volume, found):
-            if path not in sys.path:
-                sys.path.insert(0, path)
-        from two_fields import TwoFields
-
-        return TwoFields
+        def make_renderer(self, dataset, name, second):
+            if second is None:
+                return octree_volume.OctreeRenderer(dataset, name, amr_volume, **options)
+            return _two_fields(amr_volume)(dataset, name, second, amr_volume,
+                                           macrocells=options["macrocells"],
+                                           chunk=options["chunk"])
 
     return TackOctreeVolumeMapper()
+
+
+def _two_fields(amr_volume):
+    import sys
+
+    found = os.environ.get("TACK_TWO_FIELDS") or os.path.dirname(os.path.abspath(amr_volume))
+    for path in (amr_volume, found):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    from two_fields import TwoFields
+
+    return TwoFields

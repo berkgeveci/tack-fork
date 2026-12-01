@@ -742,10 +742,11 @@ def _mark_edges(active, span, cases, counts, level, number, used):
 
 @tack.kernel
 def _triangles(active, span, cases, counts, starts, level, number, slots, values, value, lo, size,
-               triangles, positions):
+               triangles, positions, ends_a, ends_b, weights):
     # Each triangle's corners as the points of its dual edges, and each point
     # (every cell meeting it writes the same bits): the crossing interpolated
-    # from the end first by position, as ``contour`` interpolates it.
+    # from the end first by position, as ``contour`` interpolates it; the two
+    # ends and the weight kept, for the other fields (``_carry``).
     for e in range(counts.shape[0]):
         if counts[e] > 0:
             base = (e // 8) * span
@@ -770,7 +771,19 @@ def _triangles(active, span, cases, counts, starts, level, number, slots, values
                         xb = lo[b] + size[b] * 0.5
                         w = _crossing(value, values[a], values[b])
                         positions[pid] = xa + w * (xb - xa)
+                        ends_a[pid] = a
+                        ends_b[pid] = b
+                        weights[pid] = w
                     at += 3
+
+
+@tack.kernel
+def _carry(ends_a, ends_b, weights, values, out):
+    # A field at each point of the surface: interpolated between its dual edge's
+    # ends with the weight the contoured field's crossing took.
+    for pid in range(out.shape[0]):
+        a = ends_a[pid]
+        out[pid] = values[a] + weights[pid] * (values[ends_b[pid]] - values[a])
 
 
 def _surface(octree, r, value):
@@ -806,15 +819,27 @@ def _surface(octree, r, value):
         idt = ids.choose(None, max(n_points, 3 * n_triangles))
         triangles = tack.empty((3 * n_triangles,), idt)
         positions = tack.empty((n_points,), tack.vec3(dtype))
+        ends_a = tack.empty((n_points,), tack.i64)
+        ends_b = tack.empty((n_points,), tack.i64)
+        weights = tack.empty((n_points,), dtype)
         if n_triangles:
             lo, size = octree.geometry()
             _triangles(active, span, cases, counts, starts, octree.level, number, slots, r.values,
-                       float(value), lo, size, triangles, positions)
+                       float(value), lo, size, triangles, positions, ends_a, ends_b, weights)
         types, offsets = uniform_cells(shapes.TRIANGLE, n_triangles, idt)
         topology = UnstructuredTopology(types, offsets, triangles, num_points=n_points)
         data = DataSet(topology, positions, dtype=dtype, **octree._frame())
         data.fields[r.name] = Field(H1(data), tack.full((n_points,), float(value), r.values.dtype),
                                     octree.units.get(r.name))
+        # The octree's other fields at the points, as the dual grid's contour carries
+        # its point fields: interpolated along each point's dual edge.
+        for name, values in octree.fields.items():
+            if name == r.name or getattr(values, "_vector_n", 0):
+                continue
+            out = tack.empty((n_points,), values.dtype)
+            if n_points:
+                _carry(ends_a, ends_b, weights, values, out)
+            data.fields[name] = Field(H1(data), out, octree.units.get(name))
     return data
 
 

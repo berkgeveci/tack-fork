@@ -98,3 +98,19 @@ def test_the_contour_is_vtks(depth):
         assert mine[3] == theirs[3]
         if value < 9.0:
             assert mine[2] == 0
+
+
+@needs_vtk
+def test_the_contour_carries_the_other_fields():
+    """The octree's other fields at the surface's points, interpolated along each
+    point's dual edge with the contoured field's weight: a linear field comes out as
+    the same linear function of the points' positions."""
+    octree = _octree((5, 4, 4), 4)
+    c = octree.centers() + np.asarray(octree.origin)
+    slope = np.array([0.5, -2.0, 3.0])
+    octree.fields["psi"] = tack.array(c @ slope + 1.0, tack.f64)
+    surface = oc.contour(octree, "phi", 6.0)
+    assert surface.num_points > 0 and set(surface.fields) == {"phi", "psi"}
+    points = surface.world_positions()
+    np.testing.assert_allclose(surface.fields["psi"].values.numpy(), points @ slope + 1.0,
+                               rtol=0, atol=1e-9)
