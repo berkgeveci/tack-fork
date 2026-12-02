@@ -307,7 +307,11 @@ assert catalog.num_points == 3 and counts.min() > 700
 
 `periodic` is a box: its side, its three sides, or its two corners. Distances
 are then to a point's nearest image, so a halo across a face of the box is
-one halo. `PointLocator`, `outliers`, `point_normals`, `connected_components`
+one halo. `None` for a side (or for both of an axis's corners) leaves that
+axis open: `periodic=(None, None, span)` wraps z alone, as a flow periodic in
+its span needs. A box more than eight times the points' extent along an axis
+is refused, since its bins would hold every point in a few and the points
+never meet across its faces there: leave that axis open instead. `PointLocator`, `outliers`, `point_normals`, `connected_components`
 and the SPH algorithms take `periodic` too.
 
 The catalogue is a point cloud with one point per halo, at its most bound

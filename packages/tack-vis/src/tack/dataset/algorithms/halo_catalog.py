@@ -56,9 +56,13 @@ def _unwrapped(positions, order, offsets, start, periodic, lx, ly, lz, out, run_
         x0 = positions[order[first]]
         for s in range(first, offsets[r + 1]):
             d = positions[order[s]] - x0
-            if periodic == 1:
-                d = [d[0] - lx * floor(d[0] / lx + 0.5), d[1] - ly * floor(d[1] / ly + 0.5),
-                     d[2] - lz * floor(d[2] / lz + 0.5)]
+            if periodic == 1:            # a side of 0: an open axis
+                if lx > 0.0:
+                    d[0] = d[0] - lx * floor(d[0] / lx + 0.5)
+                if ly > 0.0:
+                    d[1] = d[1] - ly * floor(d[1] / ly + 0.5)
+                if lz > 0.0:
+                    d[2] = d[2] - lz * floor(d[2] / lz + 0.5)
             out[s] = x0 + d
             run_of[s] = r
 
@@ -147,10 +151,14 @@ def _wrapped(points, periodic, ox, oy, oz, lx, ly, lz):
     # Back into the periodic box (local corner o, sides l).
     for h in range(points.shape[0]):
         x = points[h]
-        if periodic == 1:
-            points[h] = [ox + (x[0] - ox) - lx * floor((x[0] - ox) / lx),
-                         oy + (x[1] - oy) - ly * floor((x[1] - oy) / ly),
-                         oz + (x[2] - oz) - lz * floor((x[2] - oz) / lz)]
+        if periodic == 1:                # a side of 0: an open axis
+            if lx > 0.0:
+                x[0] = ox + (x[0] - ox) - lx * floor((x[0] - ox) / lx)
+            if ly > 0.0:
+                x[1] = oy + (x[1] - oy) - ly * floor((x[1] - oy) / ly)
+            if lz > 0.0:
+                x[2] = oz + (x[2] - oz) - lz * floor((x[2] - oz) / lz)
+            points[h] = x
 
 
 # ── The pruned search of one large halo (Viskores' MxN) ─────────────

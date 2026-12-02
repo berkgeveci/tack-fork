@@ -25,6 +25,11 @@ double precision, as ``probe`` takes them.
 A periodic box (``periodic=``, a cosmology simulation's) makes the bins tile the
 box exactly and wrap: distances are to the nearest image of each point, and a
 search reaches across the faces. A search radius must stay under half the box.
+An axis may be left open (``None`` for its side or corners: a flow periodic in
+its span alone): along it the bins cover the points, as without a box. A box
+many times the points' extent along an axis is refused (``_BOX_OVER_POINTS``):
+its bins would hold all the points in a few, and the points never meet across
+its faces there anyway.
 """
 
 import numpy as np
@@ -43,6 +48,8 @@ _PRIVATE_K = 32
 #: Bins along one axis at most, and bins in all at most per point.
 _AXIS_BINS = 1 << 20
 _BINS_PER_POINT = 4
+#: A periodic box's side at most this many times the points' extent along it.
+_BOX_OVER_POINTS = 8
 
 
 @tack.func
@@ -62,10 +69,12 @@ class _PointGrid:
     """The sorted points and their grid, for kernels: a bin is
     ``i + nx * (j + ny * k)``, its points ``point(s)`` for ``s`` in
     ``range(first(b), end(b))``, in index order; ``offset(p, x)`` is point
-    ``p`` less ``x``. In a periodic box (``PERIODIC``, compiled in) bin indices
-    wrap and ``offset`` is to the nearest image."""
+    ``p`` less ``x``. Along a periodic axis (``PX``, ``PY``, ``PZ``, compiled in)
+    bin indices wrap and ``offset`` is to the nearest image."""
 
-    PERIODIC = 0
+    PX = 0
+    PY = 0
+    PZ = 0
 
     def __init__(self, positions, order, starts, origin, inverse, dims, side, box=None):
         self.positions = positions
@@ -80,22 +89,24 @@ class _PointGrid:
         self.rings = int(max(dims))
         self.lx = self.ly = self.lz = 0.0
         if box is not None:
-            self.PERIODIC = 1
+            # A side of 0: an open axis.
             self.lx, self.ly, self.lz = (float(v) for v in box)
+            self.PX, self.PY, self.PZ = (int(v > 0) for v in box)
             # Each wrapped bin once: offsets -(n - 1) // 2 to n // 2.
-            self.rings = int(max((int(n) + 1) // 2 for n in dims))
+            self.rings = int(max((int(n) + 1) // 2 if v > 0 else int(n)
+                                 for n, v in zip(dims, box)))
 
     @tack.func
-    def _axis(self, x, o, inverse, n):
+    def _axis(self, x, o, inverse, n, periodic):
         i = tack.i64(floor((x - o) * inverse))
-        if self.PERIODIC == 0:
+        if periodic == 0:
             i = min(max(i, 0), n - 1)
         return i
 
     @tack.func
-    def _wrap(self, i, n):
+    def _wrap(self, i, n, periodic):
         w = i
-        if self.PERIODIC == 1:
+        if periodic == 1:
             w = i % n
         return w
 
@@ -103,48 +114,52 @@ class _PointGrid:
     def cell(self, x):
         """The bin's indices along each axis for position ``x``: clamped to the grid,
         or wrapped into the box."""
-        return (self._wrap(self._axis(x[0], self.ox, self.ix, self.nx), self.nx),
-                self._wrap(self._axis(x[1], self.oy, self.iy, self.ny), self.ny),
-                self._wrap(self._axis(x[2], self.oz, self.iz, self.nz), self.nz))
+        return (self._wrap(self._axis(x[0], self.ox, self.ix, self.nx, self.PX), self.nx,
+                           self.PX),
+                self._wrap(self._axis(x[1], self.oy, self.iy, self.ny, self.PY), self.ny,
+                           self.PY),
+                self._wrap(self._axis(x[2], self.oz, self.iz, self.nz, self.PZ), self.nz,
+                           self.PZ))
 
     @tack.func
-    def _range(self, x, r, o, inverse, n):
-        lo = self._axis(x - r, o, inverse, n)
-        hi = self._axis(x + r, o, inverse, n)
-        if self.PERIODIC == 1:
+    def _range(self, x, r, o, inverse, n, periodic):
+        lo = self._axis(x - r, o, inverse, n, periodic)
+        hi = self._axis(x + r, o, inverse, n, periodic)
+        if periodic == 1:
             hi = min(hi, lo + n - 1)          # one box width: no bin twice
         return lo, hi
 
     @tack.func
     def span(self, x, r):
         """The bins a ball of radius ``r`` about ``x`` touches: ``(i0, i1, j0, j1,
-        k0, k1)``, inclusive; clamped to the grid, or in a periodic box unwrapped
+        k0, k1)``, inclusive; clamped to the grid, or along a periodic axis unwrapped
         (``bin`` wraps them) and at most one box wide."""
-        i0, i1 = self._range(x[0], r, self.ox, self.ix, self.nx)
-        j0, j1 = self._range(x[1], r, self.oy, self.iy, self.ny)
-        k0, k1 = self._range(x[2], r, self.oz, self.iz, self.nz)
+        i0, i1 = self._range(x[0], r, self.ox, self.ix, self.nx, self.PX)
+        j0, j1 = self._range(x[1], r, self.oy, self.iy, self.ny, self.PY)
+        k0, k1 = self._range(x[2], r, self.oz, self.iz, self.nz, self.PZ)
         return i0, i1, j0, j1, k0, k1
 
     @tack.func
     def bin(self, i, j, k):
-        return (self._wrap(i, self.nx)
-                + self.nx * (self._wrap(j, self.ny) + self.ny * self._wrap(k, self.nz)))
+        return (self._wrap(i, self.nx, self.PX)
+                + self.nx * (self._wrap(j, self.ny, self.PY)
+                             + self.ny * self._wrap(k, self.nz, self.PZ)))
 
     @tack.func
-    def _image(self, d, length):
+    def _image(self, d, length, periodic):
         e = d
-        if self.PERIODIC == 1:
+        if periodic == 1:
             shift = length * floor(d / length + 0.5)      # its own value: not fused
             e = d - shift
         return e
 
     @tack.func
     def offset(self, p, x):
-        """Point ``p`` less ``x``: to its nearest image in a periodic box."""
+        """Point ``p`` less ``x``: to its nearest image along the periodic axes."""
         d = self.positions[p] - x
-        if self.PERIODIC == 1:
-            d = [self._image(d[0], self.lx), self._image(d[1], self.ly),
-                 self._image(d[2], self.lz)]
+        if self.PX + self.PY + self.PZ > 0:
+            d = [self._image(d[0], self.lx, self.PX), self._image(d[1], self.ly, self.PY),
+                 self._image(d[2], self.lz, self.PZ)]
         return d
 
     @tack.func
@@ -154,12 +169,12 @@ class _PointGrid:
         return squared_length(self.offset(p, x))
 
     @tack.func
-    def ring_bin(self, i, c, n):
+    def ring_bin(self, i, c, n, periodic):
         """Whether bin ``i`` along an axis of ``n`` bins is one to search about bin
-        ``c``: within the grid, or in a periodic box one of the ``n`` wrapped
-        offsets from ``c``."""
+        ``c``: within the grid, or along a periodic axis (``periodic`` 1) one of the
+        ``n`` wrapped offsets from ``c``."""
         ok = i >= 0 and i < n
-        if self.PERIODIC == 1:
+        if periodic == 1:
             ok = i - c >= -((n - 1) // 2) and i - c <= n // 2
         return ok
 
@@ -232,8 +247,9 @@ def _nearest_into(grid, x, q, own, k, best_d, best_i, base):
         for kk in range(ck - ring, ck + ring + 1):
             for jj in range(cj - ring, cj + ring + 1):
                 for ii in range(ci - ring, ci + ring + 1):
-                    inside = (grid.ring_bin(ii, ci, grid.nx) and grid.ring_bin(jj, cj, grid.ny)
-                              and grid.ring_bin(kk, ck, grid.nz))
+                    inside = (grid.ring_bin(ii, ci, grid.nx, grid.PX)
+                              and grid.ring_bin(jj, cj, grid.ny, grid.PY)
+                              and grid.ring_bin(kk, ck, grid.nz, grid.PZ))
                     far = max(abs(ii - ci), max(abs(jj - cj), abs(kk - ck)))
                     if inside and far == ring:
                         b = grid.bin(ii, jj, kk)
@@ -306,7 +322,11 @@ class PointLocator:
     ``periodic`` is a periodic box, in world coordinates: its side (a number,
     the box from zero), its three sides, or ``(lower, upper)`` corners. The bins
     then tile the box exactly, points outside it are wrapped in, and every
-    distance is to a point's nearest image.
+    distance is to a point's nearest image. ``None`` for a side, or for an
+    axis's lower and upper corner, leaves that axis open: ``(None, None, 5.0)``
+    is periodic along z alone, every 5. A periodic side more than
+    ``_BOX_OVER_POINTS`` (8) times the points' extent along it is refused: leave
+    that axis open, since the points never meet across its faces.
 
     It records the geometry it was made from and that geometry's state
     (``serves``), as ``CellLocator`` does: filters take it for any dataset of
@@ -332,16 +352,19 @@ class PointLocator:
         self._revision = arrays._revision(self._geometry)
         n = data.num_points
         self.positions = arrays.materialize(_point_values(data.geometry.values, n))
-        #: The periodic box, ``(lower, upper)`` in world coordinates, or None.
+        #: The periodic box, ``(lower, upper)`` in world coordinates (an open
+        #: axis's two the same, 0), or None.
         self.periodic = periodic_box(periodic)
-        if self.periodic is not None:
-            low = np.asarray(self.periodic[0]) - np.asarray(data.origin)
-            high = np.asarray(self.periodic[1]) - np.asarray(data.origin)
-        elif n:
+        if n:
             x = arrays.to_host(self.positions).reshape(-1, 3).astype(np.float64)
             low, high = x.min(axis=0), x.max(axis=0)
         else:
             low = high = np.zeros(3)
+        axes = periodic_axes(self.periodic)
+        if axes.any():
+            _check_box(self.periodic, axes, high - low, n)
+            low = np.where(axes, np.asarray(self.periodic[0]) - np.asarray(data.origin), low)
+            high = np.where(axes, np.asarray(self.periodic[1]) - np.asarray(data.origin), high)
         extent = high - low
         size = max(float(extent.max()), 1e-30)
         live = extent > 1e-9 * size
@@ -351,19 +374,23 @@ class PointLocator:
         else:
             side = float(bin_size)
         side = max(side, 1e-30)
-        # Bins that tile a periodic box exactly (at most the side asked), or
+        # Bins that tile a periodic axis exactly (at most the side asked), or
         # cover the points.
-        rounding = np.floor if self.periodic is not None else np.ceil
-        dims = np.where(live, np.clip(rounding(extent / side), 1, _AXIS_BINS), 1)
+        def count(side):
+            steps = extent / side
+            return np.where(live, np.clip(np.where(axes, np.floor(steps), np.ceil(steps)),
+                                          1, _AXIS_BINS), 1)
+
+        dims = count(side)
         while live.any() and np.prod(dims) > max(_BINS_PER_POINT * n, 1):
             side *= 2.0                  # too fine for the points: coarser bins
-            dims = np.where(live, np.clip(rounding(extent / side), 1, _AXIS_BINS), 1)
+            dims = count(side)
         self.dims = dims.astype(np.int64)
         self.origin = low
         self.inverse = np.where(live, self.dims / np.where(live, extent, 1.0), 0.0)
         sides = np.where(live, extent / self.dims, np.inf)
         self.side = float(sides.min()) if live.any() else 1e30
-        self._box = None if self.periodic is None else extent
+        self._box = None if self.periodic is None else np.where(axes, extent, 0.0)
         nbins = int(np.prod(self.dims))
         keys = tack.empty((n,), tack.i64)
         self.order = self.starts = tack.empty((1,), tack.i64)    # for the binning grid
@@ -394,9 +421,11 @@ class PointLocator:
     def check_radius(self, radius):
         """Refuse a search radius of half a periodic box or more: a point's nearest
         image is then not the only one within it."""
-        if self._box is not None and radius >= 0.5 * float(np.min(self._box)):
-            raise ValueError(f"a radius of {radius} reaches half the periodic box "
-                             f"({float(np.min(self._box))} across): search less far")
+        if self._box is not None:
+            across = float(np.min(self._box[self._box > 0]))
+            if radius >= 0.5 * across:
+                raise ValueError(f"a radius of {radius} reaches half the periodic box "
+                                 f"({across} across): search less far")
 
     def _queries(self, points):
         """``(queries, own)``: the locator's own points, or ``points`` -- a host array
@@ -469,20 +498,59 @@ def check_k(k):
 
 def periodic_box(periodic):
     """A periodic box as ``((lower), (upper))``, three floats each, or None: from a
-    side (the box from zero), three sides, or the two corners."""
+    side (the box from zero), three sides, or the two corners. ``None`` for a side,
+    or for both of an axis's corners, leaves the axis open: its lower and upper
+    are then both 0 (``periodic_axes``). A box open along every axis is None."""
     if periodic is None:
         return None
-    values = np.asarray(periodic, np.float64)
+    try:
+        values = np.asarray(periodic, dtype=object)
+        if values.shape not in ((), (3,), (2, 3)):
+            raise ValueError
+        open_ = np.vectorize(lambda v: v is None, otypes=[bool])(values)
+        values = np.where(open_, 0.0, values).astype(np.float64)
+    except (TypeError, ValueError):
+        raise ValueError(f"a periodic box is a side, three sides or two corners (None "
+                         f"for an open axis), not {periodic!r}") from None
     if values.shape in ((), (3,)):
         lower, upper = np.zeros(3), np.broadcast_to(values, (3,))
-    elif values.shape == (2, 3):
-        lower, upper = values
+        axes = ~np.broadcast_to(open_, (3,))
     else:
-        raise ValueError(f"a periodic box is a side, three sides or two corners, not "
-                         f"{periodic!r}")
-    if not (np.all(np.isfinite(values)) and np.all(upper > lower)):
+        lower, upper = values
+        if np.any(open_[0] != open_[1]):
+            raise ValueError(f"an open axis of a periodic box is None in both corners, "
+                             f"not {periodic!r}")
+        axes = ~open_[0]
+    if not axes.any():
+        return None
+    if not (np.all(np.isfinite(values)) and np.all(upper[axes] > lower[axes])):
         raise ValueError(f"a periodic box must have positive, finite sides, not {periodic!r}")
+    lower, upper = np.where(axes, lower, 0.0), np.where(axes, upper, 0.0)
     return tuple(map(float, lower)), tuple(map(float, upper))
+
+
+def periodic_axes(box):
+    """Which axes a ``periodic_box`` wraps: three booleans (none for None)."""
+    if box is None:
+        return np.zeros(3, bool)
+    return np.asarray(box[1]) > np.asarray(box[0])
+
+
+def _check_box(box, axes, extent, n):
+    """Refuse a periodic side many times the points' extent along it: its bins would
+    hold every point in a few, and the points never meet across its faces."""
+    if n < 2:
+        return
+    sides = np.asarray(box[1]) - np.asarray(box[0])
+    names = "xyz"
+    for a in np.flatnonzero(axes):
+        if extent[a] > 0 and sides[a] > _BOX_OVER_POINTS * extent[a]:
+            raise ValueError(
+                f"the periodic box is {sides[a]:.6g} across along {names[a]}, "
+                f"{sides[a] / extent[a]:.3g} times the points' extent there "
+                f"({extent[a]:.6g}): the points never meet across its faces. Leave "
+                f"{names[a]} open: None for its side (or its corners), e.g. "
+                f"periodic=(None, None, side) for z alone")
 
 
 def cached_point_locator(data, periodic=None):

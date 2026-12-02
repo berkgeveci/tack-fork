@@ -443,6 +443,56 @@ def test_a_radius_also_joins_cells_that_come_near():
     assert near.tolist() == [0, 0]
 
 
+def test_periodic_boxes_with_open_axes():
+    from tack.dataset.point_locator import periodic_axes, periodic_box
+
+    assert periodic_box((None, None, 5.0)) == ((0.0, 0.0, 0.0), (0.0, 0.0, 5.0))
+    box = periodic_box(((None, -1.0, 2.0), (None, 3.0, 4.0)))
+    assert box == ((0.0, -1.0, 2.0), (0.0, 3.0, 4.0))
+    assert periodic_axes(box).tolist() == [False, True, True]
+    assert periodic_box((None, None, None)) is None
+    with pytest.raises(ValueError, match="None in both corners"):
+        periodic_box(((None, 0.0, 0.0), (1.0, 1.0, 1.0)))
+    with pytest.raises(ValueError, match="positive, finite"):
+        periodic_box((None, 0.0, 1.0))
+
+
+def test_a_locator_periodic_along_one_axis_is_brute_force():
+    # A slab periodic along z alone: neighbours across the z faces, none across x's.
+    rng = np.random.default_rng(21)
+    x = rng.random((3000, 3)) * [6.0, 4.0, 2.0]
+    cloud = td.point_cloud(x)
+    near = td.PointLocator(cloud, periodic=(None, None, 2.0))
+    offsets, ids = (a.numpy() for a in near.neighbors(0.3))
+    d = x[:, None, :] - x[None, :, :]
+    d[..., 2] -= 2.0 * np.round(d[..., 2] / 2.0)
+    within = (d * d).sum(axis=2) <= 0.09
+    np.fill_diagonal(within, False)
+    for q in range(len(x)):
+        assert sorted(ids[offsets[q]:offsets[q + 1]].tolist()) == np.flatnonzero(within[q]).tolist()
+    order, d2 = near.nearest(5)
+    expected = np.sort(np.where(np.eye(len(x), dtype=bool), np.inf, (d * d).sum(axis=2)),
+                       axis=1)[:, :5]
+    np.testing.assert_allclose(d2.numpy(), expected, rtol=1e-5, atol=1e-7)
+    # Regions join across z and not across x.
+    pair = td.point_cloud(np.array([[0.05, 1.0, 0.05], [0.05, 1.0, 1.95], [5.95, 1.0, 0.05]]))
+    labels = td.connected_components(pair, radius=0.2, periodic=(None, None, 2.0))
+    assert labels.fields["point_region"].values.numpy().tolist() == [0, 0, 1]
+
+
+def test_a_periodic_box_far_larger_than_the_points_is_refused():
+    # A box of +-1e4 in x and y "so they never wrap" put every point in a few bins.
+    x = np.random.default_rng(4).random((200, 3)) * [20.0, 8.0, 5.0]
+    cloud = td.point_cloud(x)
+    with pytest.raises(ValueError, match="Leave x open"):
+        td.PointLocator(cloud, periodic=((-1e4, -1e4, 0.0), (1e4, 1e4, 5.0)))
+    with pytest.raises(ValueError, match="never meet across its faces"):
+        td.connected_components(cloud, radius=0.5, periodic=((-1e4, -1e4, 0.0),
+                                                             (1e4, 1e4, 5.0)))
+    td.PointLocator(cloud, periodic=(None, None, 5.0))           # z alone: fine
+    td.PointLocator(cloud, periodic=(30.0, 10.0, 5.0))           # a box near the data's
+
+
 @needs_vtk
 def test_clusters_are_vtks():
     x = _blobs(11)

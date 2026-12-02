@@ -29,6 +29,8 @@ from tack.runtime.cpu import CPUBackend
 pytestmark = pytest.mark.quick
 
 BOX = 10.0
+#: Periodic in x and z, open in y.
+OPEN_Y = (BOX, None, BOX)
 
 
 class _SecondCPU(CPUBackend):
@@ -92,7 +94,7 @@ def owned(piece):
 
 # -- ghost_points ------------------------------------------------------------
 
-@pytest.mark.parametrize("periodic", [None, BOX])
+@pytest.mark.parametrize("periodic", [None, BOX, OPEN_Y])
 @pytest.mark.parametrize("how", [{"radius": 0.6}, {"k": 8}])
 def test_ghost_points_give_owned_points_the_wholes_neighbours(how, periodic):
     x, fields = clumps()
@@ -255,7 +257,7 @@ def _labels(out, rows, count):
     return labels
 
 
-@pytest.mark.parametrize("periodic", [None, BOX])
+@pytest.mark.parametrize("periodic", [None, BOX, OPEN_Y])
 @pytest.mark.parametrize("least", [None, 20])
 def test_clusters_over_pieces_number_regions_as_the_whole(least, periodic):
     x, fields = clumps(seed=5)
@@ -315,7 +317,7 @@ def test_deposit_over_pieces(method):
                 np.testing.assert_allclose(got, expected, rtol=2e-6, equal_nan=True)
 
 
-@pytest.mark.parametrize("periodic", [None, BOX])
+@pytest.mark.parametrize("periodic", [None, BOX, OPEN_Y])
 def test_halo_catalog_over_pieces_is_the_wholes(periodic):
     x, fields = clumps(seed=9)
     whole = td.connected_components(cloud(x, fields), radius=0.2, min_size=30,
