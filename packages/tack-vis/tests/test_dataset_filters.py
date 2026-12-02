@@ -323,12 +323,28 @@ def test_contours_that_miss_and_bad_fields(backend):
         assert surface.num_cells == 0 and surface.num_points == 0
     with pytest.raises(TypeError, match="scalar field"):
         td.contour(data, data.geometry, 0.5)
-    data.fields["id"] = td.Field(td.H1(data), tack.arange(data.num_points))
-    with pytest.raises(TypeError, match="floating-point"):
-        td.contour(data, "id", 1.0)
     with pytest.raises(TypeError, match="with a basis"):
         td.contour(data, td.Field(td.Values(data, "faces"),
                                   _scalars(np.zeros(data.topology.faces().num_faces))), 0.5)
+
+
+@pytest.mark.parametrize("form", ["explicit", "rectilinear"])
+def test_contour_of_an_integer_field(backend, form):
+    # A mask (VTK's filters contour integer arrays; a solid body's mask at 0.5 is
+    # its surface) and integer labels contour as their values in the geometry's
+    # floating type.
+    data = _with_radius(_grid(6, form))
+    r = data.fields["r"].values.numpy()
+    for name, values, dtype, level in (("mask", r < 0.7, tack.u8, 0.5),
+                                       ("id", np.arange(data.num_points), tack.i32, 40.5)):
+        data.fields[name] = td.Field(td.H1(data), _scalars(values, dtype))
+        data.fields[name + "_f"] = td.Field(td.H1(data), _scalars(values))
+        surface = td.contour(data, name, level)
+        expected = td.contour(data, name + "_f", level)
+        assert surface.num_cells == expected.num_cells > 0
+        np.testing.assert_allclose(surface.positions(), expected.positions())
+        np.testing.assert_array_equal(surface.topology.connectivity.numpy(),
+                                      expected.topology.connectivity.numpy())
 
 
 def _levels_data(form):

@@ -440,7 +440,8 @@ How a field travels depends on where its values live:
 Integer point fields are not interpolated: `contour`, `slice` and `clip`,
 which make new points, leave them behind, while `threshold` and the other
 filters that keep whole cells carry them. To keep labels through a cut, store
-them on the cells. `td.cell_ids(data)`, as above, records which input
+them on the cells. The field `contour` cuts may itself be an integer one: a
+mask of zeros and ones contoured at 0.5 is the surface between them. `td.cell_ids(data)`, as above, records which input
 cell each output cell came from, since the output's own cells are numbered
 afresh. Cell sets come through filters the same way: an output cell is in a
 set when the cell it came from was, and the set refers to the output's own

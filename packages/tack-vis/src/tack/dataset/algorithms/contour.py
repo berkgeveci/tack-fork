@@ -14,6 +14,7 @@ from tack.dataset import ids, shapes
 from tack.dataset.algorithms._common import (
     _close,
     _compact,
+    _converted,
     _crossing,
     _end_hit,
     _field,
@@ -30,6 +31,17 @@ from tack.dataset.topology import UnstructuredTopology, uniform_cells
 from tack.runtime.dispatch import on_inputs_device
 
 __all__ = ['contour']
+
+
+def _floating(data, field):
+    """An integer scalar field (a mask, labels) as one of the geometry's floating
+    type, so that it contours as VTK's filters contour it: a mask at 0.5 is the
+    surface between its zeros and ones."""
+    dtype = arrays.dtype_of(field.values)
+    if arrays.width_of(field.values) or dtype in (tack.f32, tack.f64):
+        return field
+    to = data.dtype if data.dtype in (tack.f32, tack.f64) else tack.f32
+    return Field(field.space, _converted(field.values, to), field.unit, kind=field.kind)
 
 
 def _levels(value, field):
@@ -481,7 +493,9 @@ def contour(data, field, value, merge_points=True, fields=None, dimension=None,
     are not shared between values.
 
     ``field`` is a scalar field with a basis, or its name: ``H1`` of order 1
-    (point data), or ``L2`` (DG, an order per cell too).
+    (point data), or ``L2`` (DG, an order per cell too). An integer field (a
+    mask, labels) is contoured as values of the geometry's floating type, so a
+    mask of zeros and ones at 0.5 gives the surface between them.
 
     On segments, quads, pixels, hexahedra and voxels, and on triangles,
     tetrahedra and wedges (into Freudenthal's sub-simplices, a wedge's in
@@ -555,7 +569,8 @@ def contour(data, field, value, merge_points=True, fields=None, dimension=None,
     fields (``Constant``, values on cells) onto its triangles, from the cell
     each came from.
     """
-    value = _in_unit_of(_field(data, field), value, "contour's value")
+    field = _floating(data, _field(data, field))
+    value = _in_unit_of(field, value, "contour's value")
     from tack.dataset.ghosts import visible
 
     # Flying edges leaves hidden and refined cells out in place; elsewhere the
