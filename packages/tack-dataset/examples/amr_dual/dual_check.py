@@ -55,6 +55,10 @@ def check(label, amr, name, value):
     print(f"  dual mesh: {dual.num_cells} hexahedra over {dual.num_points} cell centres")
     s = td.contour(dual, name, value)
     report("dual mesh", *triangles(s))
+    crossed = dual_grid(amr, [name], crossing=(name, value))
+    s2 = td.contour(crossed, name, value)
+    print(f"  crossed dual cells only: {crossed.num_cells} hexahedra")
+    report("dual mesh, crossed cells", *triangles(s2))
     naive(amr, name, value)
 
 def radial(amr, centre, name="r"):
