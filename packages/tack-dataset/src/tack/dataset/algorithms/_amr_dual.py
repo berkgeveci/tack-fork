@@ -22,6 +22,8 @@ dual grid:
 The result is an ``UnstructuredTopology`` of hexahedra, collapsed where corners
 repeat, which ``contour`` takes as it takes the octree's dual grid."""
 
+import os
+
 import numpy as np
 
 import tack
@@ -41,7 +43,7 @@ class _Snap:
     cell-index box and its cells' start, and each level's width in halves of the
     finest level's cells, for snapping a position to the finest leaf holding it."""
 
-    def __init__(self, amr, tables, device):
+    def __init__(self, amr, tables, device, idt):
         nlevels = amr.num_levels
         scale = np.ones((nlevels, 3), np.int64)
         for level in range(nlevels - 2, -1, -1):
@@ -52,16 +54,16 @@ class _Snap:
             for name in ("lvl_lo", "bin_size", "bin_dims", "bin_start", "offsets", "bin_ids",
                          "box_lo", "box_hi", "cell_start"):
                 setattr(self, name, tack.array(np.ascontiguousarray(
-                    tables[name], np.int64).reshape(-1), tack.i64))
-            self.scale = tack.array(scale.reshape(-1), tack.i64)
-            self.box_level = tack.array(np.repeat(np.arange(nlevels), counts).astype(np.int64),
-                                        tack.i64)
+                    tables[name], idt.numpy_dtype).reshape(-1), idt))
+            self.scale = tack.array(scale.reshape(-1).astype(idt.numpy_dtype), idt)
+            self.box_level = tack.array(np.repeat(np.arange(nlevels), counts).astype(np.int32),
+                                        tack.i32)
         self.nlevels = nlevels
 
     @tack.func
     def box_of(self, level, q0, q1, q2):
         """The box of ``level`` holding its cell ``q``, or -1."""
-        found = tack.i64(-1)
+        found = 0 * q0 - 1
         a = 3 * level
         b0 = (q0 - self.lvl_lo[a]) // self.bin_size[a]
         b1 = (q1 - self.lvl_lo[a + 1]) // self.bin_size[a + 1]
@@ -93,8 +95,8 @@ class _Snap:
         the finest level's cells) as a cell of the hierarchy, or ``(-1, -1)``. The
         first level, from the finest, with a box holding it decides: a refined or
         hidden cell there holds no leaf."""
-        g = tack.i64(-1)
-        found = tack.i64(-1)
+        g = 0 * x0 - 1
+        found = tack.i32(-1)
         done = 0
         for m in range(self.nlevels):
             level = self.nlevels - 1 - m
@@ -113,17 +115,56 @@ class _Snap:
 
 
 @tack.func
-def _entry(starts, n, g):
-    """The box (an index into ``starts``, ``n`` of them) holding cell ``g``."""
-    low = tack.i64(0)
-    high = tack.i64(n)
-    while high - low > 1:
-        mid = (low + high) // 2
-        if starts[mid] <= g:
-            low = mid
-        else:
-            high = mid
-    return low
+def _snap_from(snap, marks, level, c0, c1, c2, hint):
+    """``snap`` for a corner of a dual of ``level``, its cell ``c`` on that level: its
+    own level first, then the coarser ones. A box of ``level`` holding the corner
+    decides, as ``snap`` would (a leaf there is the finest, or the cell would be
+    refined; a cell refined or hidden is no leaf of this dual's); none holding it,
+    no finer box can (they nest in their level's boxes), so only coarser levels are
+    searched. ``hint`` is a box of ``level`` to try before the bins (a level's boxes
+    do not overlap, so one holding the cell is the one). Gives ``(g, at, box)``:
+    ``at`` > ``level`` stands for "a finer level's"; ``box`` the box of ``level``
+    found, or ``hint``."""
+    g = 0 * c0 - 1
+    at = tack.i32(-1)
+    b = hint
+    if not (b >= 0 and c0 >= snap.box_lo[3 * b] and c0 < snap.box_hi[3 * b]
+            and c1 >= snap.box_lo[3 * b + 1] and c1 < snap.box_hi[3 * b + 1]
+            and c2 >= snap.box_lo[3 * b + 2] and c2 < snap.box_hi[3 * b + 2]):
+        b = snap.box_of(level, c0, c1, c2)
+    found = hint
+    if b >= 0:
+        found = b
+        c = snap.cell_start[b] + snap.local(b, c0, c1, c2)
+        mark = tack.i32(marks[c])
+        if (mark & _NOT_LEAF) == 0:
+            g = c
+            at = level
+        elif (mark & 8) != 0:
+            g = c
+            at = level + 1                   # refined: a finer level's shape
+    else:
+        s0 = snap.scale[3 * level]
+        s1 = snap.scale[3 * level + 1]
+        s2 = snap.scale[3 * level + 2]
+        x0 = (2 * c0 + 1) * s0
+        x1 = (2 * c1 + 1) * s1
+        x2 = (2 * c2 + 1) * s2
+        coarser = level - 1
+        while coarser >= 0 and g < 0 and at < 0:
+            q0 = x0 // (2 * snap.scale[3 * coarser])
+            q1 = x1 // (2 * snap.scale[3 * coarser + 1])
+            q2 = x2 // (2 * snap.scale[3 * coarser + 2])
+            k = snap.box_of(coarser, q0, q1, q2)
+            if k >= 0:
+                c = snap.cell_start[k] + snap.local(k, q0, q1, q2)
+                if (tack.i32(marks[c]) & _NOT_LEAF) == 0:
+                    g = c
+                at = coarser                 # found its level: a leaf there or none
+            coarser -= 1
+        if g < 0:
+            at = tack.i32(-1)
+    return g, at, found
 
 
 @tack.func
@@ -142,10 +183,37 @@ def _leaf_duals(snap, marks, g, b, level, q0, q1, q2, write, starts, connectivit
     nx = snap.box_hi[3 * b] - lo0
     ny = snap.box_hi[3 * b + 1] - lo1
     nz = snap.box_hi[3 * b + 2] - lo2
-    s0 = snap.scale[3 * level]
-    s1 = snap.scale[3 * level + 1]
-    s2 = snap.scale[3 * level + 2]
     kept = 0 * g
+    if (q0 > lo0 and q0 < lo0 + nx - 1 and q1 > lo1 and q1 < lo1 + ny - 1
+            and q2 > lo2 and q2 < lo2 + nz - 1):
+        # A cell a cell or more inside its box: every corner of its 8 duals is in
+        # the box. Seven have corner 0, their lowest, below this leaf: a lower leaf
+        # (rule 3) or no leaf (rules 1, 2), so they are another's or none. The
+        # eighth's corners are q + {0, 1}^3, read here, none lower than q.
+        ok = 1
+        c = 0
+        while c < 8 and ok == 1:
+            w = g + ((c ^ (c >> 1)) & 1) + nx * (((c >> 1) & 1) + ny * (c >> 2))
+            if (tack.i32(marks[w]) & _NOT_LEAF) != 0:
+                ok = 0
+            else:
+                corners[c] = w
+            c += 1
+        if ok == 1 and crossed == 1:
+            low = u[corners[0]]
+            high = low
+            for m in range(1, 8):
+                low = min(low, u[corners[m]])
+                high = max(high, u[corners[m]])
+            if low > value or high < value:
+                ok = 0
+        if ok == 1:
+            if write == 1:
+                for m in range(8):
+                    connectivity[starts[g] + m] = corners[m]
+            kept = 1 + 0 * g
+        return kept
+    hint = 0 * g - 1
     for d in range(8):
         # The dual cell around corner (q + offset) of this cell: the cells
         # q + offset - 1 + c, c in {0, 1}^3.
@@ -153,13 +221,14 @@ def _leaf_duals(snap, marks, g, b, level, q0, q1, q2, write, starts, connectivit
         p1 = q1 + ((d >> 1) & 1)
         p2 = q2 + (d >> 2)
         ok = 1
-        for c in range(8):
+        c = 0
+        while c < 8 and ok == 1:
             if ok == 1:
                 c0 = p0 - 1 + ((c ^ (c >> 1)) & 1)
                 c1 = p1 - 1 + ((c >> 1) & 1)
                 c2 = p2 - 1 + (c >> 2)
-                v = tack.i64(-1)
-                at = tack.i64(-1)
+                v = 0 * g - 1
+                at = tack.i32(-1)
                 if (c0 >= lo0 and c0 < lo0 + nx and c1 >= lo1 and c1 < lo1 + ny
                         and c2 >= lo2 and c2 < lo2 + nz):
                     w = snap.cell_start[b] + (c0 - lo0) + nx * ((c1 - lo1) + ny * (c2 - lo2))
@@ -167,8 +236,7 @@ def _leaf_duals(snap, marks, g, b, level, q0, q1, q2, write, starts, connectivit
                         v = w
                         at = level
                 else:
-                    v, at = snap.snap(marks, (2 * c0 + 1) * s0, (2 * c1 + 1) * s1,
-                                      (2 * c2 + 1) * s2)
+                    v, at, hint = _snap_from(snap, marks, level, c0, c1, c2, hint)
                 if v < 0 or at > level:
                     ok = 0                       # outside, a hole, or a finer level's
                 elif at == level and (c2 < q2 or (c2 == q2 and (
@@ -176,6 +244,7 @@ def _leaf_duals(snap, marks, g, b, level, q0, q1, q2, write, starts, connectivit
                     ok = 0                       # a lower leaf of this level makes it
                 else:
                     corners[c] = v
+            c += 1
         if ok == 1 and crossed == 1:
             low = u[corners[0]]
             high = low
@@ -193,13 +262,12 @@ def _leaf_duals(snap, marks, g, b, level, q0, q1, q2, write, starts, connectivit
 
 
 @tack.kernel
-def _duals(snap, marks, rows, nboxes, nrows, write, starts, counts, connectivity, crossed,
+def _duals(snap, marks, row_box, rows, nrows, write, starts, counts, connectivity, crossed,
            u, value):
-    # A thread a row of a box (``rows``: each box's first row, CSR), its cells along
-    # x, each leaf's dual cells by _leaf_duals: the box found and its row decoded
-    # once a row, not once a cell.
+    # The CPU's: a thread a row of a box (``row_box`` its box, ``rows`` each box's first
+    # row), its cells along x in turn, each leaf's dual cells by _leaf_duals.
     for t in range(nrows):
-        b = _entry(rows, nboxes, t)
+        b = row_box[t]
         level = snap.box_level[b]
         nx = snap.box_hi[3 * b] - snap.box_lo[3 * b]
         ny = snap.box_hi[3 * b + 1] - snap.box_lo[3 * b + 1]
@@ -207,7 +275,7 @@ def _duals(snap, marks, rows, nboxes, nrows, write, starts, counts, connectivity
         q1 = snap.box_lo[3 * b + 1] + row % ny
         q2 = snap.box_lo[3 * b + 2] + row // ny
         first = snap.cell_start[b] + nx * row
-        corners = tack.local_array(tack.i64, 8)
+        corners = tack.local_array_like(snap.cell_start, 8)
         for i in range(nx):
             g = first + i
             kept = 0 * g
@@ -221,10 +289,35 @@ def _duals(snap, marks, rows, nboxes, nrows, write, starts, counts, connectivity
 
 
 @tack.kernel
-def _centres(snap, origin, spacing, rows, nboxes, nrows, out):
+def _duals_2d(snap, marks, row_box, rows, nrows, width, write, starts, counts, connectivity,
+              crossed, u, value):
+    # A GPU's: a thread a cell, launched over (row, cell in the row), the rows as wide
+    # as the widest box, so neighbouring threads take neighbouring cells; threads past
+    # their row's end do nothing.
+    for t, i in tack.ndindex(nrows, width):
+        b = row_box[t]
+        nx = snap.box_hi[3 * b] - snap.box_lo[3 * b]
+        corners = tack.local_array_like(snap.cell_start, 8)
+        if i < nx:
+            level = snap.box_level[b]
+            ny = snap.box_hi[3 * b + 1] - snap.box_lo[3 * b + 1]
+            row = t - rows[b]
+            g = snap.cell_start[b] + nx * row + i
+            kept = 0 * g
+            if (tack.i32(marks[g]) & _NOT_LEAF) == 0 and (write == 0 or counts[g] > 0):
+                kept = _leaf_duals(snap, marks, g, b, level, snap.box_lo[3 * b] + i,
+                                   snap.box_lo[3 * b + 1] + row % ny,
+                                   snap.box_lo[3 * b + 2] + row // ny, write, starts,
+                                   connectivity, crossed, u, value, corners)
+            if write == 0:
+                counts[g] = 8 * kept
+
+
+@tack.kernel
+def _centres(snap, origin, spacing, row_box, rows, nrows, out):
     # Each cell's centre, from its box's image, a thread a row of a box.
     for t in range(nrows):
-        b = _entry(rows, nboxes, t)
+        b = row_box[t]
         nx = snap.box_hi[3 * b] - snap.box_lo[3 * b]
         ny = snap.box_hi[3 * b + 1] - snap.box_lo[3 * b + 1]
         row = t - rows[b]
@@ -235,6 +328,21 @@ def _centres(snap, origin, spacing, rows, nboxes, nrows, out):
         z = origin[3 * b + 2] + (k + 0.5) * spacing[3 * b + 2]
         for i in range(nx):
             out[first + i] = [origin[3 * b] + (i + 0.5) * spacing[3 * b], y, z]
+
+
+_BEGAN = [None]
+
+
+def _phase(label, began=_BEGAN):
+    """Study-only: with TACK_DUAL_TIMES, each phase's time after a sync."""
+    import time
+
+    if os.environ.get("TACK_DUAL_TIMES"):
+        tack.sync()
+        now = time.perf_counter()
+        if began[0] is not None and label:
+            print(f"    {label}: {(now - began[0]) * 1e3:.0f} ms", flush=True)
+        began[0] = now
 
 
 def dual_grid(amr, fields=None, crossing=None):
@@ -255,8 +363,16 @@ def dual_grid(amr, fields=None, crossing=None):
     if tables is None:
         raise NotImplementedError("the study's dual mesh takes image boxes")
     first = boxes[0]
+    total_cells = int(np.prod(np.maximum(np.asarray(tables["box_hi"]) - np.asarray(tables["box_lo"]),
+                                         1), axis=1).sum())
+    reach = int(np.abs(np.concatenate([tables["box_lo"], tables["box_hi"]])).max()) * 2 * int(
+        np.prod([max(r) for r in amr.ratios]) if amr.ratios else 1) + 2
+    # 32-bit indices where every index and snapped position fits: integer arithmetic
+    # in 64 bits is emulated on Apple's GPUs.
+    idt = tack.i32 if max(total_cells, reach) < 2**31 - 1 else tack.i64
     with first.device:
-        snap = _Snap(amr, tables, first.device)
+        _phase(None)
+        snap = _Snap(amr, tables, first.device, idt)
         marks = arrays._joined([box.ghosts.cells for box in boxes])
         n = marks.shape[0]
         counts = tack.empty((n,), tack.i64)
@@ -265,19 +381,33 @@ def dual_grid(amr, fields=None, crossing=None):
         extent = np.asarray(tables["box_hi"]) - np.asarray(tables["box_lo"])
         row_counts = (extent[:, 1] * extent[:, 2]).astype(np.int64)
         row_starts = np.concatenate([[0], np.cumsum(row_counts)]).astype(np.int64)
-        rows = tack.array(row_starts, tack.i64)
+        rows = tack.array(row_starts.astype(idt.numpy_dtype), idt)
         nrows = int(row_starts[-1])
-        nb = len(boxes)
+        row_box = tack.array(np.repeat(np.arange(len(boxes)), row_counts).astype(idt.numpy_dtype),
+                             idt)
+        width = int(extent[:, 0].max()) if len(boxes) else 1
+        # The 2D launch on GPUs; TACK_DUAL_2D runs it on the CPU too (to test it).
+        gpu = first.device.type != "cpu" or bool(os.environ.get("TACK_DUAL_2D"))
+
+        def duals(*args):
+            if gpu:
+                _duals_2d(snap, marks, row_box, rows, nrows, width, *args)
+            else:
+                _duals(snap, marks, row_box, rows, nrows, *args)
         if crossing is None:
             test = (0, tack.zeros((1,), first.dtype), 0.0)
         else:
             test = (1, arrays._joined([box.fields[crossing[0]].values for box in boxes]),
                     float(crossing[1]))
-        _duals(snap, marks, rows, nb, nrows, 0, one, counts, one, *test)
+        _phase("tables, marks and field joined")
+        duals(0, one, counts, one, *test)
+        _phase("counting pass")
         starts = tack.empty((n,), tack.i64)
         total = exclusive_scan(counts, starts, n) if n else 0
+        _phase("scan")
         connectivity = tack.empty((max(total, 1),), tack.i64)
-        _duals(snap, marks, rows, nb, nrows, 1, starts, counts, connectivity, *test)
+        duals(1, starts, counts, connectivity, *test)
+        _phase("writing pass")
         if total == 0:
             connectivity = tack.empty((0,), tack.i64)
         # The cells' centres, from each box's image.
@@ -288,7 +418,8 @@ def dual_grid(amr, fields=None, crossing=None):
                              .reshape(-1), dtype)
         positions = tack.empty((n,), tack.vec(3, dtype))
         if n:
-            _centres(snap, origin, spacing, rows, nb, nrows, positions)
+            _centres(snap, origin, spacing, row_box, rows, nrows, positions)
+        _phase("centres")
         cells = total // 8
         types, offsets = uniform_cells(shapes.HEXAHEDRON, cells, tack.i64)
         topology = UnstructuredTopology(types, offsets, connectivity, num_points=n)
