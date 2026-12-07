@@ -251,10 +251,66 @@ def _start(data, field, out):
         _first_values(materialize(field.values), out, data.num_points)
 
 
+@tack.device_class
+class _GridPoints:
+    """The points of a group of same-shaped grids of ``cx * cy * cz`` cells and ``nx * ny *
+    nz`` points (a 2D grid one point layer, its cells one), by ``p = (i, j, k)``, ``k``
+    running through the grids one after another (``boxes``, each grid's cells and
+    points from ``cell_start`` and ``point_start``)."""
+
+    __tack_iterate__ = ("nx", "ny", "nzb")
+
+    def __init__(self, cx, cy, cz, nx, ny, nz, boxes, cell_start, point_start):
+        self.cx, self.cy, self.cz = cx, cy, cz
+        self.nx, self.ny, self.nz = nx, ny, nz
+        self.nzb = self.nz * boxes.shape[0]
+        self.boxes = boxes
+        self.cell_start = cell_start
+        self.point_start = point_start
+
+
+@tack.kernel
+def _cell_means_at_points(grid, values, out):
+    # Each point the mean of the cells around it, at most 2^3, read in increasing
+    # cell id, as the point links list them, and divided by their number: the
+    # links path's sum, in the same order, with no links.
+    for p in grid:
+        box = grid.boxes[p[2] // grid.nz]
+        k = p[2] % grid.nz
+        total = values[grid.cell_start[box]] * 0
+        n = 0
+        for dk in range(2):
+            ck = k - 1 + dk
+            if ck >= 0 and ck < grid.cz:
+                for dj in range(2):
+                    cj = p[1] - 1 + dj
+                    if cj >= 0 and cj < grid.cy:
+                        for di in range(2):
+                            ci = p[0] - 1 + di
+                            if ci >= 0 and ci < grid.cx:
+                                v = values[grid.cell_start[box] + ci
+                                           + grid.cx * (cj + grid.cy * ck)]
+                                if n == 0:
+                                    total = v
+                                else:
+                                    total += v
+                                n += 1
+        out[grid.point_start[box] + p[0] + grid.nx * (p[1] + grid.ny * k)] = total / n
+
+
 def _onto_points(data, field, values):
     """Order-1 H1: each point the mean of what the cells around it give it -- their
-    corner values -- summed in a fixed order through the point links."""
+    corner values -- summed in a fixed order through the point links; cell values
+    on a topology whose points are grids (``point_grids``: a structured grid, a box
+    set), by arithmetic, in the same order, with no links (study)."""
     topology = data.topology
+    grids = getattr(topology, "point_grids", None)
+    if grids is not None and isinstance(field.space, Constant) and data.num_points:
+        out = _like(values, data.num_points)
+        cells = materialize(field.values)
+        for grid in grids():
+            _cell_means_at_points(_GridPoints(*grid), cells, out)
+        return out
     groups = topology.groups() if isinstance(topology, UnstructuredTopology) else ()
     if (len(groups) == 1 and isinstance(field.space, Constant) and groups[0].count
             and groups[0].shape.REFERENCE):

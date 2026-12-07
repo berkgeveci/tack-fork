@@ -915,6 +915,14 @@ class StructuredTopology(_Topology):
     def groups(self):
         return self._groups
 
+    def point_grids(self):
+        """Its points as grids whose cells around a point are found by arithmetic
+        (study, ``study/structured-point-cells``): one grid, ``(cx, cy, cz, nx, ny, nz,
+        boxes, cell_start, point_start)``, its one box at 0."""
+        dims = tuple(self.point_dims) + (1,) * (3 - len(self.point_dims))
+        zero = tack.zeros((1,), self.id_dtype, device=self.device)
+        return [(dims[0] - 1, max(dims[1] - 1, 1), max(dims[2] - 1, 1), *dims, zero, zero, zero)]
+
 
 # ── Derived faces ───────────────────────────────────────────────────
 

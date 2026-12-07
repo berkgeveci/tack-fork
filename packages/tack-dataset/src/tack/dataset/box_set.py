@@ -145,6 +145,13 @@ class BoxSetTopology(_Topology):
     def groups(self):
         return self._groups
 
+    def point_grids(self):
+        """Its points as grids whose cells around a point are found by arithmetic: one
+        a box shape, ``(cx, cy, cz, nx, ny, nz, boxes, cell_start, point_start)``, a box's points
+        all its own."""
+        return [(g.args[0], g.args[1], g.args[2], g.args[0] + 1, g.args[1] + 1, g.args[2] + 1,
+                 g.args[3], self.cell_start, self.point_start) for g in self._groups]
+
 
 def box_set(amr, fields=None):
     """``amr``'s boxes as one ``DataSet`` over a ``BoxSetTopology``: their cell and
