@@ -66,6 +66,17 @@ class _BoxSetHexahedra:
     def index(self, c):
         return c[0] + self.cx * (c[1] + self.cy * c[2])
 
+    @tack.func
+    def point_box(self, c):
+        """The box cell ``c`` is in, for reading its corners' positions in place."""
+        return self.boxes[c[2] // self.cz]
+
+    @tack.func
+    def point_index(self, c, j):
+        """Corner ``j``'s (i, j, k) in its cell's box."""
+        a, b, d = self._corner(j)
+        return [c[0] + a, c[1] + b, c[2] % self.cz + d]
+
 
 #: log2 of the points in a bucket of ``_BoxSetPoints``' table: 512, fewer than a box
 #: of 8^3 cells has (9^3), so a bucket of such boxes spans at most two.
@@ -103,6 +114,14 @@ class _BoxSetPoints(_Implicit):
         return [self.origin[3 * b] + i * self.spacing[3 * b],
                 self.origin[3 * b + 1] + j * self.spacing[3 * b + 1],
                 self.origin[3 * b + 2] + k * self.spacing[3 * b + 2]]
+
+    @tack.func
+    def get_box_ijk(self, b, at):
+        """The point at ``at`` = (i, j, k) of box ``b``: ``get``'s position, with no
+        search for the box."""
+        return [self.origin[3 * b] + at[0] * self.spacing[3 * b],
+                self.origin[3 * b + 1] + at[1] * self.spacing[3 * b + 1],
+                self.origin[3 * b + 2] + at[2] * self.spacing[3 * b + 2]]
 
 
 class BoxSetTopology(_Topology):

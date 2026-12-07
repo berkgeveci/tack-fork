@@ -1421,6 +1421,15 @@ class _ArrayIJKStorage(_ArrayStorage):
         return self.array.get_ijk(at)
 
 
+class _ArrayBoxStorage(_ArrayStorage):
+    """An implicit array of the points of many grids (a box set's, study), which also
+    reads the point at ``(i, j, k)`` of grid ``b``."""
+
+    @tack.func
+    def get_box_ijk(self, b, at):
+        return self.array.get_box_ijk(b, at)
+
+
 # ── Addressing: which value a point is ──────────────────────────────
 
 
@@ -1440,9 +1449,20 @@ class _StructuredPointAddress:
         return self.get_ijk(self.point_index(c, j))
 
 
+class _BoxPointAddress:
+    """For a box set's cells (study): the storage reads the corner's (i, j, k) in the
+    cell's box directly, with no search for the point's box."""
+
+    @tack.func
+    def point_value(self, c, j):
+        return self.get_box_ijk(self.point_box(c), self.point_index(c, j))
+
+
 def point_address(kind, storage, ijk=True):
     """The addressing mixin for entities of ``kind`` over ``storage``; ``ijk`` False
     when the storage's (i, j, k) are not the cells' (see ``_space_parts``)."""
+    if hasattr(kind, "point_box") and hasattr(storage, "get_box_ijk"):
+        return _BoxPointAddress
     if ijk and issubclass(kind, _StructuredCells) and hasattr(storage, "get_ijk"):
         return _StructuredPointAddress
     return _PointAddress
@@ -4583,7 +4603,8 @@ def storage(values):
     from tack.arrays import _DeviceArray, _Implicit
 
     if isinstance(values, _Implicit):
-        mixin = _ArrayIJKStorage if hasattr(values, "get_ijk") else _ArrayStorage
+        mixin = (_ArrayBoxStorage if hasattr(values, "get_box_ijk")
+                 else _ArrayIJKStorage if hasattr(values, "get_ijk") else _ArrayStorage)
         return mixin, {"array": values}
     if isinstance(values, _DeviceArray):
         return _ExplicitStorage, {"values": values}
