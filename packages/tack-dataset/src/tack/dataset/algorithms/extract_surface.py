@@ -19,6 +19,7 @@ from tack.dataset.dataset import Field
 from tack.dataset.sets import Set
 from tack.dataset.spaces import H1, L2
 from tack.dataset.topology import (
+    StructuredTopology,
     UnstructuredTopology,
     _degenerate,
     _face_row,
@@ -112,6 +113,99 @@ def _open_faces(cells, sides, marks, rows, kinds, face_starts, point_starts, typ
                     ids[at] = cells.face_id(c, k)
                     at += 1
                     p += n
+
+
+@tack.func
+def _open_grid_side(cells, c, k, marks):
+    """``_open_side`` on a structured grid's hexahedra (study): the cell across local
+    face ``k`` -- faces 0 to 5 are -x, +x, -y, +y, -z, +z (``_HEXAHEDRON_FACES``) --
+    found by index, open where there is none or it is hidden or refined. A grid's
+    faces are never degenerate."""
+    a = k // 2
+    step = 2 * (k % 2) - 1
+    n0 = c[0] + (step if a == 0 else 0)
+    n1 = c[1] + (step if a == 1 else 0)
+    n2 = c[2] + (step if a == 2 else 0)
+    other = n0 + cells.cx * (n1 + cells.cy * n2)
+    outside = n0 < 0 or n0 >= cells.cx or n1 < 0 or n1 >= cells.cy or n2 < 0 or n2 >= cells.cz
+    return outside or (tack.i32(marks[other]) & 40) != 0
+
+
+@tack.kernel
+def _open_grid_face_counts(cells, marks, faces, points):
+    # _open_face_counts on a structured grid: the cells across by index.
+    for c in cells:
+        e = cells.entity_id(c)
+        n = 0
+        m = 0
+        if (tack.i32(marks[e]) & 40) == 0:
+            for k in range(cells.NUM_FACES):
+                if _open_grid_side(cells, c, k, marks):
+                    n += 1
+                    m += _row_points(_face_row(cells, c, k))
+        faces[e] = n
+        points[e] = m
+
+
+@tack.kernel
+def _open_grid_faces(cells, marks, face_starts, point_starts, types, offsets, connectivity,
+                     owners):
+    # _open_faces on a structured grid: the same faces, in the same order, each
+    # going round outward for its cell (_face_row), found by index.
+    for c in cells:
+        e = cells.entity_id(c)
+        if (tack.i32(marks[e]) & 40) == 0:
+            at = face_starts[e]
+            p = point_starts[e]
+            for k in range(cells.NUM_FACES):
+                if _open_grid_side(cells, c, k, marks):
+                    row = _face_row(cells, c, k)
+                    n = _row_points(row)
+                    types[at] = tack.u8(_row_kind(row))
+                    offsets[at] = p
+                    for j in range(n):
+                        connectivity[p + j] = row[j]
+                    owners[at] = e
+                    at += 1
+                    p += n
+
+
+def _masked_grid_surface(data, marks, fields):
+    """``_masked_surface`` of a structured grid of hexahedra with no field on its faces
+    (study): the same faces, in the same order, on the same points, each cell's
+    neighbours found by index rather than through the topology's derived faces,
+    which a grid of N cells holds about 3 N of."""
+    n = data.num_cells
+    idt = data.id_dtype
+    face_counts = tack.empty((n,), tack.i32)
+    point_counts = tack.empty((n,), tack.i32)
+    group = next(g for g in data.launch_groups("cells", []) if g.count)
+    cells = data.domain_view("cells", group)
+    _open_grid_face_counts(cells, marks, face_counts, point_counts)
+    odt = id_types.for_output(data, 24 * n)
+    face_starts = tack.empty((n,), odt)
+    point_starts = tack.empty((n,), odt)
+    count = exclusive_scan(face_counts, face_starts, n) if n else 0
+    length = exclusive_scan(point_counts, point_starts, n) if n else 0
+    types = tack.empty((count,), tack.u8)
+    offsets = tack.empty((count + 1,), odt)
+    connectivity = tack.empty((length,), odt)
+    owners = tack.empty((count,), idt)
+    if count:
+        _open_grid_faces(cells, marks, face_starts, point_starts, types, offsets, connectivity,
+                         owners)
+    _close(offsets, count, length)
+    used, points = _used_points(connectivity, data.num_points, idt)
+    surface = UnstructuredTopology(types, offsets, connectivity, num_points=used)
+    out = carry(data, surface, points=Take(points), cells=Pieces(owners), fields=fields)
+    return _keep_traces(data, out, owners, points, fields)
+
+
+def _on_cells_and_points(data, fields):
+    """Whether every field ``fields`` selects is on points or cells: none needs the
+    faces' ids carried."""
+    return all(getattr(data.fields[name].space, "on", None) in ("points", "cells")
+               for name in selected(data, fields))
 
 
 def _masked_surface(data, marks, fields):
@@ -388,6 +482,13 @@ def extract_surface(data, faces=None, fields=None):
             raise TypeError("extract_surface of pieces takes their boundary; choose faces "
                             "of each piece instead")
         return _surface_of_pieces(data, fields)
+    if type(data.topology).__name__ == "BoxSetTopology" and faces is None:
+        # A box set (study): each group of same-shaped boxes stacked into one
+        # structured grid, whose faces are found by arithmetic; the layers between
+        # boxes, hidden, bound each box. The groups' surfaces appended.
+        from tack.dataset.box_set import by_groups
+
+        return by_groups(extract_surface, data, fields=fields)
     from tack.dataset.algorithms._refine import _masks
 
     marks, hidden = _masks(data)
@@ -395,6 +496,9 @@ def extract_surface(data, faces=None, fields=None):
             and data.topology.dimension == 3 and getattr(data.topology, "reference_cells", True)
             and not _has_order_two(data, fields)):
         # Hidden and refined cells left out in place, the topology's faces kept.
+        if (isinstance(data.topology, StructuredTopology)
+                and len(data.topology.point_dims) == 3 and _on_cells_and_points(data, fields)):
+            return _masked_grid_surface(data, marks, fields)
         return _masked_surface(data, marks, fields)
     if faces is None:
         data = visible(data)
