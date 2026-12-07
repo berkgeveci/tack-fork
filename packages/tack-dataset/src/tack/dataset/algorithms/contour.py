@@ -555,6 +555,14 @@ def contour(data, field, value, merge_points=True, fields=None, dimension=None,
     fields (``Constant``, values on cells) onto its triangles, from the cell
     each came from.
     """
+    if type(data.topology).__name__ == "BoxSetTopology" and isinstance(field, str):
+        # A box set (study): each group of same-shaped boxes stacked into one
+        # structured grid, so flying edges runs on it, the results appended.
+        from tack.dataset.box_set import by_groups
+
+        return by_groups(contour, data, field, value, merge_points=merge_points,
+                         fields=fields, dimension=dimension, subdivision=subdivision,
+                         tolerance=tolerance, exact=exact)
     value = _in_unit_of(_field(data, field), value, "contour's value")
     from tack.dataset.ghosts import visible
 

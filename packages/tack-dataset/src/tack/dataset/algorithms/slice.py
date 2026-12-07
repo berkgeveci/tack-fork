@@ -38,6 +38,14 @@ def slice(data, function, merge_points=True, fields=None, value=0.0, subdivision
     cells are subdivided, and the cutter's cells are linear.)"""
     from tack.dataset.algorithms import _flying_edges
 
+    if type(data.topology).__name__ == "BoxSetTopology":
+        # A box set (study): each group of same-shaped boxes stacked into one
+        # structured grid, so the plane cutter runs on it, the results appended.
+        from tack.dataset.box_set import by_groups
+
+        return by_groups(slice, data, function, merge_points=merge_points, fields=fields,
+                         value=value, subdivision=subdivision, tolerance=tolerance,
+                         exact=exact)
     if (merge_points and subdivision is None and tolerance is None
             and _flying_edges.cuts(data, function)):
         from tack.dataset.algorithms.contour import plane_cut

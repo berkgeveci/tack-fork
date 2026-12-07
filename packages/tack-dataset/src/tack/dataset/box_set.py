@@ -213,3 +213,168 @@ def box_set(amr, fields=None):
         data.ghosts = Ghosts(cells=arrays._joined([b.ghosts.cells for b in boxes]),
                              points=arrays._joined([b.ghosts.points for b in boxes]))
     return data
+
+
+# -- A group of same-shaped boxes stacked into one structured grid -------------------
+
+#: ``Ghosts.HIDDENCELL``, for the layers of cells between stacked boxes.
+_HIDDEN = tack.constant(32, tack.u8)
+
+
+@tack.device_class
+class _StackedPoints(_Implicit):
+    """The points of a group of same-shaped boxes stacked along z into one grid of
+    ``(nx, ny, nz * boxes)`` points, each from its own box's image: point (i, j, kb)
+    is point (i, j, kb % nz) of box ``boxes[kb // nz]``, at its image's ``origin + (i,
+    j, k) * spacing``, as the box's ``UniformCoordinates`` gives it."""
+
+    def __init__(self, boxes, origin, spacing, nx, ny, nz, dtype):
+        self.boxes = boxes
+        self.origin = origin
+        self.spacing = spacing
+        self.nx, self.ny, self.nz = nx, ny, nz
+        self.point_dims = (nx, ny, nz * boxes.shape[0])
+        _metadata(self, nx * ny * nz * boxes.shape[0], 3, dtype)
+
+    @tack.func
+    def get_ijk(self, at):
+        b = self.boxes[at[2] // self.nz]
+        k = at[2] % self.nz
+        return [self.origin[3 * b] + at[0] * self.spacing[3 * b],
+                self.origin[3 * b + 1] + at[1] * self.spacing[3 * b + 1],
+                self.origin[3 * b + 2] + k * self.spacing[3 * b + 2]]
+
+    @tack.func
+    def get(self, p):
+        i = p % self.nx
+        rest = p // self.nx
+        return self.get_ijk([i, rest % self.ny, rest // self.ny])
+
+
+@tack.kernel
+def _stacked_points(values, boxes, point_start, per_box, out):
+    # A point field in the stacked order: the group's boxes' points one box after
+    # another (each box's points are its own, x fastest).
+    for t in range(out.shape[0]):
+        out[t] = values[point_start[boxes[t // per_box]] + t % per_box]
+
+
+@tack.kernel
+def _stacked_cells(values, boxes, cell_start, layer, cz, zero, out):
+    # A cell field (or the marks) in the stacked order: each box's cells, then a
+    # layer of cells between it and the next box, which take ``zero`` (hidden, for
+    # the marks).
+    for t in range(out.shape[0]):
+        level = t // layer
+        q = level // (cz + 1)
+        k = level % (cz + 1)
+        if k == cz:
+            out[t] = zero
+        else:
+            out[t] = values[cell_start[boxes[q]] + k * layer + t % layer]
+
+
+def stacked(data, fields=None):
+    """The box set ``data``'s groups, each a structured grid of its boxes stacked along
+    z, the layers of cells between boxes hidden (``Ghosts.HIDDENCELL``), so filters'
+    structured paths -- flying edges -- run on each: ``[DataSet]``, a group each, its
+    point and cell fields (``fields``, all by default) and cell marks in the stacked
+    order. Filters that leave hidden cells out give each box's own result."""
+    from tack.dataset.dataset import DataSet, Field
+    from tack.dataset.ghosts import Ghosts
+    from tack.dataset.spaces import H1, Constant
+    from tack.dataset.topology import StructuredTopology
+
+    topology = data.topology
+    positions = data.geometry.values
+    names = list(data.fields) if fields is None else list(fields)
+    marks = data.ghosts.cells if data.ghosts is not None else None
+    out = []
+    with data.device:
+        for group in topology.groups():
+            cx, cy, cz, boxes = group.args[0], group.args[1], group.args[2], group.args[3]
+            nb = int(boxes.shape[0])
+            nx, ny, nz = cx + 1, cy + 1, cz + 1
+            grid = StructuredTopology((nx, ny, nz * nb), id_dtype=topology.id_dtype)
+            points = _StackedPoints(boxes, positions.origin, positions.spacing, nx, ny, nz,
+                                    data.dtype)
+            piece = DataSet(grid, Field(H1(grid), points, data.unit), dtype=data.dtype,
+                            **data._frame())
+            layer = cx * cy
+            for name in names:
+                field = data.fields[name]
+                values = arrays.materialize(field.values)
+                if isinstance(field.space, Constant):
+                    stacked_values = tack.empty((grid.num_cells,), values.dtype)
+                    _stacked_cells(values, boxes, topology.cell_start, layer, cz, 0,
+                                   stacked_values)
+                    piece.fields[name] = Field(Constant(piece), stacked_values, field.unit)
+                else:
+                    stacked_values = tack.empty((grid.num_points,), values.dtype)
+                    _stacked_points(values, boxes, topology.point_start, nx * ny * nz,
+                                    stacked_values)
+                    piece.fields[name] = Field(H1(piece), stacked_values, field.unit)
+            cell_marks = tack.empty((grid.num_cells,), tack.u8)
+            if marks is not None:
+                _stacked_cells(marks, boxes, topology.cell_start, layer, cz, _HIDDEN, cell_marks)
+            else:
+                _hidden_layers(boxes, layer, cz, cell_marks)
+            piece.ghosts = Ghosts(cells=cell_marks)
+            out.append(piece)
+    return out
+
+
+@tack.kernel
+def _hidden_layers(boxes, layer, cz, out):
+    for t in range(out.shape[0]):
+        out[t] = _HIDDEN if (t // layer) % (cz + 1) == cz else tack.u8(0)
+
+
+@tack.kernel
+def _shifted(rows, base, out, at):
+    for t in range(rows.shape[0]):
+        out[at + t] = rows[t] + base
+
+
+def appended(pieces):
+    """Unstructured datasets of one cell shape end to end as one: their points, cells
+    and the fields every piece has, numbered piece after piece; no point merged."""
+    from tack.dataset.dataset import DataSet, Field
+    from tack.dataset.spaces import H1, Constant
+    from tack.dataset.topology import UnstructuredTopology, uniform_cells
+
+    pieces = [p for p in pieces if p.num_cells]
+    if not pieces:
+        return None
+    first = pieces[0]
+    shape = int(first.topology.groups()[0].shape.ID)
+    per_cell = int(first.topology.groups()[0].shape.NUM_POINTS)
+    num_points = sum(p.num_points for p in pieces)
+    num_cells = sum(p.num_cells for p in pieces)
+    idt = ids.choose(None, max(num_points, per_cell * num_cells))
+    with first.device:
+        rows = tack.empty((num_cells * per_cell,), idt)
+        at, base = 0, 0
+        for p in pieces:
+            connectivity = arrays.materialize(p.topology.connectivity)
+            _shifted(connectivity, base, rows, at)
+            at += int(connectivity.shape[0])
+            base += p.num_points
+        types, offsets = uniform_cells(shape, num_cells, idt)
+        topology = UnstructuredTopology(types, offsets, rows, num_points=num_points)
+        positions = tack.concat([arrays.materialize(p.geometry.values) for p in pieces])
+        out = DataSet(topology, positions, dtype=first.dtype, **first._frame())
+        for name, field in first.fields.items():
+            if all(name in p.fields for p in pieces):
+                values = tack.concat([arrays.materialize(p.fields[name].values) for p in pieces])
+                space = Constant(out) if isinstance(field.space, Constant) else H1(out)
+                out.fields[name] = Field(space, values, field.unit)
+    return out
+
+
+def by_groups(algorithm, data, *args, fields=None, **kwargs):
+    """``algorithm`` (``contour``, ``slice``) of the box set ``data``, run on each of its
+    groups stacked into one structured grid (`stacked`), so it takes its structured
+    path; the groups' results appended (`appended`)."""
+    return appended([algorithm(piece, *args, fields=fields, **kwargs)
+                     for piece in stacked(data)])
