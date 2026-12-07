@@ -67,32 +67,33 @@ class _BoxSetHexahedra:
         return c[0] + self.cx * (c[1] + self.cy * c[2])
 
 
+#: log2 of the points in a bucket of ``_BoxSetPoints``' table: 512, fewer than a box
+#: of 8^3 cells has (9^3), so a bucket of such boxes spans at most two.
+_BUCKET_SHIFT = tack.constant(9)
+
+
 @tack.device_class
 class _BoxSetPoints(_Implicit):
-    """Every box's points end to end, each from its box's image: point ``p``'s box by a
-    binary search of ``starts`` (each box's first point, and the total), then the
-    box's ``origin + (i, j, k) * spacing``, as the box's own ``UniformCoordinates``
-    gives it."""
+    """Every box's points end to end, each from its box's image: point ``p``'s box from
+    a table of each bucket of ``2**_BUCKET_SHIFT`` points' first box (``first``), then
+    as many steps as boxes start in the bucket after it (one at most where every box
+    has a bucket's points or more, as AMR-Wind's do; a binary search of 15,598 boxes
+    for every corner made cell_quality 2.6 times slower); then the box's ``origin +
+    (i, j, k) * spacing``, as the box's own ``UniformCoordinates`` gives it."""
 
-    def __init__(self, starts, origin, spacing, dims, nboxes, dtype):
+    def __init__(self, starts, origin, spacing, dims, first, dtype):
         self.starts = starts
         self.origin = origin
         self.spacing = spacing
         self.dims = dims
-        self.nboxes = nboxes
+        self.first = first
         _metadata(self, int(starts.numpy()[-1]), 3, dtype)
 
     @tack.func
     def get(self, p):
-        low = 0 * p
-        high = low + self.nboxes
-        while high - low > 1:
-            mid = (low + high) // 2
-            if self.starts[mid] <= p:
-                low = mid
-            else:
-                high = mid
-        b = low
+        b = self.first[p >> _BUCKET_SHIFT]
+        while self.starts[b + 1] <= p:
+            b += 1
         local = p - self.starts[b]
         nx = self.dims[3 * b]
         ny = self.dims[3 * b + 1]
@@ -166,12 +167,16 @@ def box_set(amr, fields=None):
     with first.device:
         topology = BoxSetTopology(cells, first.device)
         starts = np.concatenate([[0], np.cumsum(np.prod(cells + 1, axis=1))]).astype(np.int64)
+        # Each bucket's first box: the last box starting at or before the bucket.
+        buckets = (int(starts[-1]) >> int(_BUCKET_SHIFT)) + 1
+        bucket_box = np.searchsorted(starts, np.arange(buckets, dtype=np.int64) << int(_BUCKET_SHIFT),
+                                     side="right") - 1
         positions = _BoxSetPoints(
             tack.array(starts, tack.i64),
             tack.array(rows[:, 0:3].reshape(-1).astype(dtype.numpy_dtype), dtype),
             tack.array(rows[:, 3:6].reshape(-1).astype(dtype.numpy_dtype), dtype),
             tack.array(rows[:, 6:9].reshape(-1).astype(np.int64), tack.i64),
-            len(boxes), dtype)
+            tack.array(bucket_box.astype(np.int64), tack.i64), dtype)
         data = DataSet(topology, positions, dtype=dtype, **first._frame())
         names = list(first.fields) if fields is None else list(fields)
         for name in names:

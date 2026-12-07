@@ -55,6 +55,11 @@ start = time.perf_counter()
 qs = [td.cell_quality(b) for b in boxes]
 tack.sync()
 log(f"  cell_quality, box by box: {(time.perf_counter() - start) * 1e3:.0f} ms")
-a = q.values.numpy() if hasattr(q, "values") else None
-b = np.concatenate([x.values.numpy() for x in qs]) if a is not None else None
-log(f"  cell_quality the same bits in order: {a is not None and np.array_equal(a, b)}")
+def flat(result):
+    """``cell_quality``'s fields (a dict of them) as one host array, one column each."""
+    fields = result.values() if isinstance(result, dict) else [result]
+    return np.column_stack([f.values.numpy().reshape(-1) for f in fields])
+
+
+log(f"  cell_quality the same bits in order: "
+    f"{np.array_equal(flat(q), np.concatenate([flat(x) for x in qs]))}")
