@@ -274,12 +274,46 @@ def _stacked_cells(values, boxes, cell_start, layer, cz, zero, out):
             out[t] = values[cell_start[boxes[q]] + k * layer + t % layer]
 
 
-def stacked(data, fields=None):
+def _box_bounds(topology, positions):
+    """Each box's least and greatest corner, ``(n, 3)`` host arrays each, from its
+    image's origin, spacing and cells; kept on the topology."""
+    if "_bounds" not in topology.__dict__:
+        origin = positions.origin.numpy().reshape(-1, 3).astype(np.float64)
+        spacing = positions.spacing.numpy().reshape(-1, 3).astype(np.float64)
+        dims = positions.dims.numpy().reshape(-1, 3).astype(np.float64)
+        far = origin + (dims - 1) * spacing
+        topology._bounds = (np.minimum(origin, far), np.maximum(origin, far))
+    return topology._bounds
+
+
+def plane_boxes(data, plane, values):
+    """Which boxes of the box set ``data`` a plane (``implicit.Plane``) at signed
+    distances ``values`` can cut: a box whose corners' distances all lie on one side
+    of every value makes nothing. A host mask over the boxes."""
+    lo, hi = _box_bounds(data.topology, data.geometry.values)
+    if any(data.origin):
+        plane = plane._relative_to(data.origin)
+    normal = np.array([plane.nx, plane.ny, plane.nz])
+    origin = np.array([plane.ox, plane.oy, plane.oz])
+    corners = np.stack([np.where(np.array([(c >> a) & 1 for a in range(3)], bool), hi, lo)
+                        for c in range(8)])                     # (8, n, 3)
+    distance = (corners - origin) @ normal                      # (8, n)
+    low, high = distance.min(axis=0), distance.max(axis=0)
+    slack = 1e-9 * max(float(np.abs(hi - lo).max()), 1.0)
+    keep = np.zeros(len(low), bool)
+    for v in np.atleast_1d(np.asarray(values, np.float64)):
+        keep |= (low - slack <= v) & (v <= high + slack)
+    return keep
+
+
+def stacked(data, fields=None, keep=None):
     """The box set ``data``'s groups, each a structured grid of its boxes stacked along
     z, the layers of cells between boxes hidden (``Ghosts.HIDDENCELL``), so filters'
     structured paths -- flying edges -- run on each: ``[DataSet]``, a group each, its
     point and cell fields (``fields``, all by default) and cell marks in the stacked
-    order. Filters that leave hidden cells out give each box's own result."""
+    order. Filters that leave hidden cells out give each box's own result. ``keep``,
+    a host mask over the boxes, leaves the others out (a group with none, whole).
+    """
     from tack.dataset.dataset import DataSet, Field
     from tack.dataset.ghosts import Ghosts
     from tack.dataset.spaces import H1, Constant
@@ -293,6 +327,12 @@ def stacked(data, fields=None):
     with data.device:
         for group in topology.groups():
             cx, cy, cz, boxes = group.args[0], group.args[1], group.args[2], group.args[3]
+            if keep is not None:
+                members = boxes.numpy()
+                members = members[keep[members]]
+                if not len(members):
+                    continue
+                boxes = tack.array(members.astype(boxes.dtype.numpy_dtype), boxes.dtype)
             nb = int(boxes.shape[0])
             nx, ny, nz = cx + 1, cy + 1, cz + 1
             grid = StructuredTopology((nx, ny, nz * nb), id_dtype=topology.id_dtype)
@@ -343,9 +383,10 @@ def appended(pieces):
     from tack.dataset.spaces import H1, Constant
     from tack.dataset.topology import UnstructuredTopology, uniform_cells
 
-    pieces = [p for p in pieces if p.num_cells]
+    given = list(pieces)
+    pieces = [p for p in given if p.num_cells]
     if not pieces:
-        return None
+        return given[0] if given else None          # empty, but a dataset
     first = pieces[0]
     shape = int(first.topology.groups()[0].shape.ID)
     per_cell = int(first.topology.groups()[0].shape.NUM_POINTS)
@@ -372,9 +413,13 @@ def appended(pieces):
     return out
 
 
-def by_groups(algorithm, data, *args, fields=None, **kwargs):
+def by_groups(algorithm, data, *args, fields=None, keep=None, **kwargs):
     """``algorithm`` (``contour``, ``slice``) of the box set ``data``, run on each of its
     groups stacked into one structured grid (`stacked`), so it takes its structured
-    path; the groups' results appended (`appended`)."""
+    path; the groups' results appended (`appended`). ``keep``, a host mask over the
+    boxes, leaves out those that can make nothing."""
+    if keep is not None and not keep.any():
+        keep = keep.copy()
+        keep[0] = True              # one box, which makes nothing: an empty result
     return appended([algorithm(piece, *args, fields=fields, **kwargs)
-                     for piece in stacked(data)])
+                     for piece in stacked(data, keep=keep)])
