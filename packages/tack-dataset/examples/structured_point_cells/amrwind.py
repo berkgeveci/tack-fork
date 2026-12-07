@@ -8,13 +8,13 @@ import sys
 import time
 
 sys.path.insert(0, os.path.expanduser("~/Work/amrex-reader"))
-from amrex_reader import read_plotfile  # noqa: E402
-import vtkmodules.vtkCommonDataModel  # noqa: E402,F401
+import vtkmodules.vtkCommonDataModel  # noqa: F401
+from amrex_reader import read_plotfile
 
-import tack  # noqa: E402
-import tack.dataset as td  # noqa: E402
-from tack.dataset.box_set import box_set  # noqa: E402
-from tack.interop.vtk import vtk_to_dataset  # noqa: E402
+import tack
+import tack.dataset as td
+from tack.dataset.box_set import box_set
+from tack.interop.vtk import vtk_to_dataset
 
 F = "mag_vorticity"
 amr = vtk_to_dataset(read_plotfile(os.path.expanduser("~/Data/amrwind/plt255900"), fields=[F]),

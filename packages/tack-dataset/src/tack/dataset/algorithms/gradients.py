@@ -714,6 +714,66 @@ def _place_rows(rows, k, out):
         out[i][3 * k + 2] = g[2]
 
 
+@tack.kernel
+def _corner_gradient_means(grid, cells, u, out):
+    # Each point the mean of its cells' gradients at it, by arithmetic on a grid of
+    # straight hexahedra (study): the cells around the point in increasing id, as
+    # the point links list them, each one's gradient at the corner the point is
+    # (corner 4 d + 2 b + (a ^ b) of offset (a, b, d)), from its edges, as
+    # _corner_gradients computes it, summed and divided by their number, as the
+    # links' mean is. Only where no corner is flat or folded (_grid_corners).
+    for p in grid:
+        q = p[2] // grid.nz
+        box = grid.boxes[q]
+        k = p[2] % grid.nz
+        total = tack.vec3(0.0, 0.0, 0.0)
+        n = 0
+        for dk in range(2):
+            ck = k - 1 + dk
+            if ck >= 0 and ck < grid.cz:
+                for dj in range(2):
+                    cj = p[1] - 1 + dj
+                    if cj >= 0 and cj < grid.cy:
+                        for di in range(2):
+                            ci = p[0] - 1 + di
+                            if ci >= 0 and ci < grid.cx:
+                                a = p[0] - ci
+                                b = p[1] - cj
+                                corner = 4 * (k - ck) + 2 * b + (a ^ b)
+                                c = [ci, cj, q * grid.cz + ck]
+                                ea, eb, ed, pg = _hexahedron_corner(cells, u, c, corner)
+                                bc, ca, ab, det, scaled = _edges_frame(ea, eb, ed)
+                                g = (pg[0] * bc + pg[1] * ca + pg[2] * ab) / det
+                                if n == 0:
+                                    total = g
+                                else:
+                                    total += g
+                                n += 1
+        out[grid.point_start[box] + p[0] + grid.nx * (p[1] + grid.ny * k)] = total / n
+
+
+def _grid_corners(data, field):
+    """Whether a scalar field's gradients at the points can go by arithmetic
+    (`_corner_gradient_means`): the topology's points are grids (``point_grids``) of
+    3D hexahedra on `_by_edges`' path (straight, an order-1 field), at the positions
+    of an unrotated image or of a box set's images, each spacing positive -- so no
+    corner is flat or folded, and every corner counts in its point's mean."""
+    from tack.arrays import UniformCoordinates
+
+    if getattr(data.topology, "point_grids", None) is None or not data.num_points:
+        return False
+    groups = data.topology.groups()
+    if not groups or any(g.shape is not shapes.Hexahedron or not _by_edges(data, field, g)
+                         for g in groups):
+        return False
+    positions = data.geometry.values
+    if type(positions) is UniformCoordinates:
+        return not positions.ORIENTED and min(positions._spacing) > 0
+    if type(positions).__name__ == "_BoxSetPoints":     # the study's box set
+        return bool((positions.spacing.numpy() > 0).all())
+    return False
+
+
 def _scalar_gradients(data, field, at):
     if isinstance(at, L2):
         # At an L2 space's nodes: each cell's own, from the cell alone.
@@ -746,6 +806,14 @@ def _scalar_gradients(data, field, at):
     # the cells around each point, in layout order (VTK's and Viskores' point
     # gradients). Lines and vertices contribute zero; a polyhedron gives its
     # cell's gradient at each of its points, as on a polyhedral topology.
+    if _grid_corners(data, field):
+        from tack.dataset.algorithms.project import _GridPoints
+
+        out = _vectors(data.num_points, data.dtype)
+        for grid, group in zip(data.topology.point_grids(), data.topology.groups()):
+            _corner_gradient_means(_GridPoints(*grid), data.domain_view("cells", group),
+                                   field.view(group), out)
+        return out
     start_of, total = corner_layout(data.topology)
     corners = _vectors(total, data.dtype)
     # Each shape's corners say; a polyhedron's (its cell's gradient) never are.

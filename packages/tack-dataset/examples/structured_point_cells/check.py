@@ -13,9 +13,9 @@ import tack.dataset as td
 from tack.dataset.topology import StructuredTopology
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tests"))
-from test_amr import hierarchy  # noqa: E402
+from test_amr import hierarchy
 
-from tack.dataset.box_set import BoxSetTopology, box_set  # noqa: E402
+from tack.dataset.box_set import BoxSetTopology, box_set
 
 
 def both(data, name):
