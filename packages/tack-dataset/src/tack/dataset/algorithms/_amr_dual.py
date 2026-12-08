@@ -42,10 +42,12 @@ class _Snap:
     cell-index box and its cells' start, and each level's width in halves of the
     finest level's cells, for snapping a position to the finest leaf holding it."""
 
-    def __init__(self, amr, tables, slot_start, device, idt):
+    def __init__(self, amr, tables, slot_start, slot_lo, slot_hi, device, idt):
         """``tables``: every rank's boxes (`_hierarchy_tables`); ``slot_start``: where
         each box's cells start in this rank's arrays (its own boxes and the halo's),
-        -1 for a box it does not have."""
+        -1 for a box it does not have; ``slot_lo``, ``slot_hi``: the part of each box
+        held there, in its level's cell indices (an own box whole, a halo box the
+        part a seam corner can read)."""
         nlevels = amr.num_levels
         scale = np.ones((nlevels, 3), np.int64)
         for level in range(nlevels - 2, -1, -1):
@@ -56,6 +58,10 @@ class _Snap:
                 setattr(self, name, tack.array(np.ascontiguousarray(
                     tables[name], idt.numpy_dtype).reshape(-1), idt))
             self.slot_start = tack.array(np.asarray(slot_start).astype(idt.numpy_dtype), idt)
+            self.slot_lo = tack.array(np.ascontiguousarray(slot_lo, idt.numpy_dtype)
+                                      .reshape(-1), idt)
+            self.slot_hi = tack.array(np.ascontiguousarray(slot_hi, idt.numpy_dtype)
+                                      .reshape(-1), idt)
             self.scale = tack.array(scale.reshape(-1).astype(idt.numpy_dtype), idt)
             self.box_level = tack.array(np.asarray(tables["box_level"], np.int32), tack.i32)
         self.nlevels = nlevels
@@ -83,11 +89,21 @@ class _Snap:
 
     @tack.func
     def local(self, b, q0, q1, q2):
-        """Cell ``q`` of box ``b``'s level as an index into the box's cells."""
-        nx = self.box_hi[3 * b] - self.box_lo[3 * b]
-        ny = self.box_hi[3 * b + 1] - self.box_lo[3 * b + 1]
-        return (q0 - self.box_lo[3 * b]) + nx * ((q1 - self.box_lo[3 * b + 1])
-                                                 + ny * (q2 - self.box_lo[3 * b + 2]))
+        """Cell ``q`` of box ``b``'s level as an index into the cells held of the box
+        (its slot's part)."""
+        nx = self.slot_hi[3 * b] - self.slot_lo[3 * b]
+        ny = self.slot_hi[3 * b + 1] - self.slot_lo[3 * b + 1]
+        return (q0 - self.slot_lo[3 * b]) + nx * ((q1 - self.slot_lo[3 * b + 1])
+                                                  + ny * (q2 - self.slot_lo[3 * b + 2]))
+
+    @tack.func
+    def held(self, b, q0, q1, q2):
+        """Whether this rank holds box ``b``'s cell ``q``: a box it has, ``q`` in the
+        part of it held."""
+        return (self.slot_start[b] >= 0 and q0 >= self.slot_lo[3 * b]
+                and q0 < self.slot_hi[3 * b] and q1 >= self.slot_lo[3 * b + 1]
+                and q1 < self.slot_hi[3 * b + 1] and q2 >= self.slot_lo[3 * b + 2]
+                and q2 < self.slot_hi[3 * b + 2])
 
     @tack.func
     def snap(self, marks, x0, x1, x2):
@@ -107,10 +123,11 @@ class _Snap:
                 b = self.box_of(level, q0, q1, q2)
                 if b >= 0:
                     done = 1
-                    c = self.slot_start[b] + self.local(b, q0, q1, q2)
-                    if self.slot_start[b] >= 0 and (tack.i32(marks[c]) & _NOT_LEAF) == 0:
-                        g = c
-                        found = level
+                    if self.held(b, q0, q1, q2):
+                        c = self.slot_start[b] + self.local(b, q0, q1, q2)
+                        if (tack.i32(marks[c]) & _NOT_LEAF) == 0:
+                            g = c
+                            found = level
         return g, found
 
 
@@ -136,9 +153,10 @@ def _snap_from(snap, marks, level, c0, c1, c2, hint):
     if b >= 0:
         found = b
         c = snap.slot_start[b] + snap.local(b, c0, c1, c2)
-        mark = tack.i32(marks[c]) if snap.slot_start[b] >= 0 else _NOT_LEAF
-        if snap.slot_start[b] < 0:
-            g = 0 * c0 - 1                   # a box this rank has not got: no leaf
+        has = snap.held(b, c0, c1, c2)
+        mark = tack.i32(marks[c]) if has else _NOT_LEAF
+        if not has:
+            g = 0 * c0 - 1                   # a box (or part) this rank has not got
         elif (mark & _NOT_LEAF) == 0:
             g = c
             at = level
@@ -159,9 +177,10 @@ def _snap_from(snap, marks, level, c0, c1, c2, hint):
             q2 = x2 // (2 * snap.scale[3 * coarser + 2])
             k = snap.box_of(coarser, q0, q1, q2)
             if k >= 0:
-                c = snap.slot_start[k] + snap.local(k, q0, q1, q2)
-                if snap.slot_start[k] >= 0 and (tack.i32(marks[c]) & _NOT_LEAF) == 0:
-                    g = c
+                if snap.held(k, q0, q1, q2):
+                    c = snap.slot_start[k] + snap.local(k, q0, q1, q2)
+                    if (tack.i32(marks[c]) & _NOT_LEAF) == 0:
+                        g = c
                 at = coarser                 # found its level: a leaf there or none
             coarser -= 1
         if g < 0:
@@ -321,16 +340,19 @@ def _centres(snap, origin, spacing, row_box, row_local, nrows, out):
     # Each cell's centre, from its box's image, a thread a row of a box.
     for t in range(nrows):
         b = row_box[t]
-        nx = snap.box_hi[3 * b] - snap.box_lo[3 * b]
-        ny = snap.box_hi[3 * b + 1] - snap.box_lo[3 * b + 1]
+        nx = snap.slot_hi[3 * b] - snap.slot_lo[3 * b]
+        ny = snap.slot_hi[3 * b + 1] - snap.slot_lo[3 * b + 1]
         row = row_local[t]
-        j = row % ny
-        k = row // ny
+        # The part held starts this many cells into the box (its image's origin is
+        # the box's first point).
+        i0 = snap.slot_lo[3 * b] - snap.box_lo[3 * b]
+        j = row % ny + snap.slot_lo[3 * b + 1] - snap.box_lo[3 * b + 1]
+        k = row // ny + snap.slot_lo[3 * b + 2] - snap.box_lo[3 * b + 2]
         first = snap.slot_start[b] + nx * row
         y = origin[3 * b + 1] + (j + 0.5) * spacing[3 * b + 1]
         z = origin[3 * b + 2] + (k + 0.5) * spacing[3 * b + 2]
         for i in range(nx):
-            out[first + i] = [origin[3 * b] + (i + 0.5) * spacing[3 * b], y, z]
+            out[first + i] = [origin[3 * b] + (i0 + i + 0.5) * spacing[3 * b], y, z]
 
 
 _BEGAN = [None]
@@ -406,10 +428,11 @@ def _owners(amr):
 
 
 def _needs(amr, tables, owner):
-    """``{rank: global ids}``: which of every rank's boxes each rank needs from the
-    others: a box another rank owns that overlaps one of its boxes grown by one cell
-    of that box's level, compared on the finest level's lattice -- every leaf a seam
-    corner of the rank's own leaves can snap to. The pairs that meet are found by
+    """``{rank: (global ids, lo, hi)}``: which of every rank's boxes each rank needs
+    from the others, and the part of each it needs (in the box's level's cells,
+    ``[lo, hi)``): a box another rank owns that overlaps one of its boxes grown by
+    one cell of that box's level, compared on the finest level's lattice, and where
+    they meet -- every leaf a seam corner of the rank's own leaves can snap to. The pairs that meet are found by
     bins on the current device (``_box_pairs``): testing each rank's boxes against
     every other box on the host took 2.9 s on 2 ranks over AMR-Wind's 15,598 boxes
     and 4.3 s on 4, the same on every rank."""
@@ -429,47 +452,91 @@ def _needs(amr, tables, owner):
     second = found.second.numpy() if found.count else np.zeros(0, np.int64)
     across = owner[first] != owner[second]
     first, second = first[across], second[across]
+    # The part of box ``second`` a seam corner of ``first``'s leaves can read: where it
+    # meets ``first`` grown by a cell of its level, in ``second``'s level's cells (a
+    # cell holding a corner overlaps that region, so the floor and ceiling keep it);
+    # per rank and box, the box around every such part.
+    meet_lo = np.maximum(grown[first, 0], lo[second])
+    meet_hi = np.minimum(grown[first, 1], hi[second])
+    part_lo = meet_lo // s[second]
+    part_hi = -(-meet_hi // s[second])
     out = {}
     for rank in range(amr.world.size):
-        out[rank] = np.unique(second[owner[first] == rank])
+        rows = np.flatnonzero(owner[first] == rank)
+        ids, at = np.unique(second[rows], return_inverse=True)
+        box_lo = np.full((len(ids), 3), np.iinfo(np.int64).max, np.int64)
+        box_hi = np.full((len(ids), 3), np.iinfo(np.int64).min, np.int64)
+        np.minimum.at(box_lo, at, part_lo[rows])
+        np.maximum.at(box_hi, at, part_hi[rows])
+        out[rank] = (ids, box_lo, box_hi)
     return out
 
 
-def _halo(amr, tables, owner, mine, boxes, names, device):
-    """The boxes this rank needs from others (`_needs`), received: ``(ids, marks,
-    {name: values})``, each box's cells one after another in the order of ``ids``;
-    this rank's boxes sent to the ranks that need them, through
-    ``tack.communication`` (one block a rank)."""
+def _halo(amr, tables, owner, mine, own_marks, own_fields, slot_start, device):
+    """The parts of boxes this rank needs from others (`_needs`), received: ``(ids, lo,
+    hi, marks, {name: values})``, each part's cells one after another (x fastest) in
+    the order of ``ids``; the parts of this rank's boxes others need, gathered from
+    its joined arrays (``own_marks``, ``own_fields``, each box at ``slot_start``) and
+    sent through ``tack.communication`` (one block a rank)."""
+    import time
+
     from tack import communication as tc
+    from tack.communication._kernels import gather
 
     world = amr.world
+    t0 = time.perf_counter()
     with device:
         needs = _needs(amr, tables, owner)
+    t1 = time.perf_counter()
     blocks = tc.Blocks([device], world)
-    place = {int(g): k for k, g in enumerate(mine)}
+    extent = tables["box_hi"] - tables["box_lo"]
     outgoing = {world.rank: {}}
     for rank in range(world.size):
         if rank == world.rank:
             continue
-        send = [int(g) for g in needs[rank] if owner[g] == world.rank]
-        if not send:
+        ids, lo, hi = needs[rank]
+        keep = owner[ids] == world.rank
+        ids, lo, hi = ids[keep], lo[keep], hi[keep]
+        if not len(ids):
             continue
+        # Each part's cells as places in this rank's arrays, x fastest.
+        places = []
+        for g, a, z in zip(ids, lo, hi):
+            n = z - a
+            k, j, i = np.meshgrid(np.arange(n[2]), np.arange(n[1]), np.arange(n[0]),
+                                  indexing="ij")
+            box_lo, nx, ny = tables["box_lo"][g], extent[g, 0], extent[g, 1]
+            places.append((slot_start[g] + (a[0] - box_lo[0] + i)
+                           + nx * ((a[1] - box_lo[1] + j) + ny * (a[2] - box_lo[2] + k)))
+                          .reshape(-1))
         with device:
-            message = {"ids": tack.array(np.asarray(send, np.int64), tack.i64),
-                       "marks": tack.concat([boxes[place[g]][1].ghosts.cells for g in send])}
-            for name in names:
-                message["field " + name] = tack.concat(
-                    [arrays.materialize(boxes[place[g]][1].fields[name].values) for g in send])
+            where = tack.array(np.concatenate(places).astype(np.int64), tack.i64)
+            message = {"ids": tack.array(ids.astype(np.int64), tack.i64),
+                       "parts": tack.array(np.concatenate([lo, hi], axis=1)
+                                           .reshape(-1).astype(np.int64), tack.i64),
+                       "marks": gather(own_marks, where)}
+            for name, values in own_fields.items():
+                message["field " + name] = gather(values, where)
         outgoing[world.rank][rank] = message
+    tack.sync()
+    t2 = time.perf_counter()
     received = blocks.exchange(outgoing)[world.rank]
-    ids, marks, values = [], [], {name: [] for name in names}
+    tack.sync()
+    if os.environ.get("TACK_DUAL_TIMES"):
+        print(f"    halo on rank {world.rank}: needs {(t1 - t0) * 1e3:.0f} ms, parts gathered "
+              f"{(t2 - t1) * 1e3:.0f} ms, exchanged {(time.perf_counter() - t2) * 1e3:.0f} ms",
+              flush=True)
+    ids, parts, marks, values = [], [], [], {name: [] for name in own_fields}
     for source in sorted(received):
         message = received[source]
         ids.append(message["ids"].numpy())
+        parts.append(message["parts"].numpy().reshape(-1, 6))
         marks.append(message["marks"])
-        for name in names:
+        for name in own_fields:
             values[name].append(message["field " + name])
-    return (np.concatenate(ids) if ids else np.zeros(0, np.int64), marks, values)
+    parts = np.concatenate(parts) if parts else np.zeros((0, 6), np.int64)
+    return (np.concatenate(ids) if ids else np.zeros(0, np.int64), parts[:, :3], parts[:, 3:],
+            marks, values)
 
 
 def dual_grid(amr, fields=None, crossing=None):
@@ -507,18 +574,37 @@ def dual_grid(amr, fields=None, crossing=None):
     device = first.device if first is not None else as_device(get_backend())
     tables = _hierarchy_tables(amr, boxes)
     owner, mine = _owners(amr)
-    if amr.world.size > 1:
-        halo_ids, halo_marks, halo_values = _halo(amr, tables, owner, mine, boxes, names,
-                                                  device)
-    else:
-        halo_ids, halo_marks, halo_values = np.zeros(0, np.int64), [], {n: [] for n in names}
-    # Slots: this rank's boxes, then the halo's, each box's cells one after another.
+    _phase(None)
+    # Slots: this rank's boxes whole, then the halo's parts, each one's cells one
+    # after another (x fastest).
     extent = tables["box_hi"] - tables["box_lo"]
     cells_of = np.prod(np.maximum(extent, 1), axis=1)
-    slots = np.concatenate([mine, halo_ids]).astype(np.int64)
     slot_start = np.full(len(owner), -1, np.int64)
-    slot_start[slots] = np.concatenate([[0], np.cumsum(cells_of[slots])[:-1]])
-    total_cells = int(cells_of[slots].sum())
+    slot_start[mine] = np.concatenate([[0], np.cumsum(cells_of[mine])[:-1]]).astype(np.int64)
+    with device:
+        own_marks = (arrays._joined([b.ghosts.cells for _, b in boxes]) if boxes
+                     else tack.empty((0,), tack.u8))
+        own_fields = {name: (arrays._joined([arrays.materialize(b.fields[name].values)
+                                             for _, b in boxes]) if boxes
+                             else tack.empty((0,), field_types[name])) for name in names}
+    if amr.world.size > 1:
+        halo_ids, halo_lo, halo_hi, halo_marks, halo_values = _halo(
+            amr, tables, owner, mine, own_marks, own_fields, slot_start, device)
+    else:
+        halo_ids, halo_marks, halo_values = np.zeros(0, np.int64), [], {n: [] for n in names}
+        halo_lo = halo_hi = np.zeros((0, 3), np.int64)
+    slot_lo = tables["box_lo"].astype(np.int64).copy()
+    slot_hi = tables["box_hi"].astype(np.int64).copy()
+    slot_lo[halo_ids], slot_hi[halo_ids] = halo_lo, halo_hi
+    held = slot_hi - slot_lo
+    held_cells = np.prod(np.maximum(held, 1), axis=1)
+    slots = np.concatenate([mine, halo_ids]).astype(np.int64)
+    slot_start[slots] = np.concatenate([[0], np.cumsum(held_cells[slots])[:-1]])
+    total_cells = int(held_cells[slots].sum())
+    if os.environ.get("TACK_DUAL_TIMES"):
+        print(f"    halo: {len(halo_ids)} boxes, {int(held_cells[halo_ids].sum())} cells "
+              f"(whole: {int(cells_of[halo_ids].sum())}); own {int(cells_of[mine].sum())}",
+              flush=True)
     reach = int(np.abs(np.concatenate([tables["box_lo"], tables["box_hi"]])).max()) * 2 * int(
         np.prod([max(r) for r in amr.ratios]) if amr.ratios else 1) + 2
     # 32-bit indices where every index and snapped position fits: integer arithmetic
@@ -526,8 +612,9 @@ def dual_grid(amr, fields=None, crossing=None):
     idt = tack.i32 if max(total_cells, reach) < 2**31 - 1 else tack.i64
 
     def rows_of(ids):
-        """Each row of cells along x of boxes ``ids``: its box and its row in the box."""
-        per = (extent[ids, 1] * extent[ids, 2]).astype(np.int64)
+        """Each row of cells along x of the parts of boxes ``ids`` held: its box and its
+        row in the part."""
+        per = (held[ids, 1] * held[ids, 2]).astype(np.int64)
         box = np.repeat(ids, per)
         local = np.arange(int(per.sum()), dtype=np.int64) - np.repeat(
             np.cumsum(per) - per, per)
@@ -535,18 +622,11 @@ def dual_grid(amr, fields=None, crossing=None):
                 tack.array(local.astype(idt.numpy_dtype), idt), int(per.sum()))
 
     with device:
-        _phase(None)
-        snap = _Snap(amr, tables, slot_start, device, idt)
-        own_marks = ([arrays._joined([b.ghosts.cells for _, b in boxes])] if boxes
-                     else [tack.empty((0,), tack.u8)])
-        marks = tack.concat([*own_marks, *halo_marks])
+        snap = _Snap(amr, tables, slot_start, slot_lo, slot_hi, device, idt)
+        marks = tack.concat([own_marks, *halo_marks]) if halo_marks else own_marks
         n = marks.shape[0]
-        joined = {}
-        for name in names:
-            own = ([arrays._joined([arrays.materialize(b.fields[name].values)
-                                    for _, b in boxes])] if boxes
-                   else [tack.empty((0,), field_types[name])])
-            joined[name] = tack.concat([*own, *halo_values[name]])
+        joined = {name: (tack.concat([own_fields[name], *halo_values[name]])
+                         if halo_values[name] else own_fields[name]) for name in names}
         counts = tack.zeros((n,), tack.i64)        # the halo's cells emit nothing
         one = tack.zeros((1,), tack.i64)
         if crossing is None:
