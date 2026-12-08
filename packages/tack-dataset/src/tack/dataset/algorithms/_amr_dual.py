@@ -409,7 +409,12 @@ def _needs(amr, tables, owner):
     """``{rank: global ids}``: which of every rank's boxes each rank needs from the
     others: a box another rank owns that overlaps one of its boxes grown by one cell
     of that box's level, compared on the finest level's lattice -- every leaf a seam
-    corner of the rank's own leaves can snap to."""
+    corner of the rank's own leaves can snap to. The pairs that meet are found by
+    bins on the current device (``_box_pairs``): testing each rank's boxes against
+    every other box on the host took 2.9 s on 2 ranks over AMR-Wind's 15,598 boxes
+    and 4.3 s on 4, the same on every rank."""
+    from tack.dataset._box_pairs import pairs
+
     nlevels = amr.num_levels
     scale = np.ones((nlevels, 3), np.int64)
     for level in range(nlevels - 2, -1, -1):
@@ -417,20 +422,16 @@ def _needs(amr, tables, owner):
     s = scale[tables["box_level"]]
     lo = tables["box_lo"] * s
     hi = tables["box_hi"] * s
+    grown = np.stack([lo - s, hi + s], axis=1)
+    found = pairs(grown, np.stack([lo, hi], axis=1), amr.dimension, closed=False,
+                  distinct=True)
+    first = found.first.numpy() if found.count else np.zeros(0, np.int64)
+    second = found.second.numpy() if found.count else np.zeros(0, np.int64)
+    across = owner[first] != owner[second]
+    first, second = first[across], second[across]
     out = {}
     for rank in range(amr.world.size):
-        theirs = np.flatnonzero(owner == rank)
-        others = np.flatnonzero(owner != rank)
-        if not len(theirs) or not len(others):
-            out[rank] = np.zeros(0, np.int64)
-            continue
-        glo, ghi = lo[theirs] - s[theirs], hi[theirs] + s[theirs]
-        needed = np.zeros(len(others), bool)
-        for a in range(0, len(theirs), 512):          # a chunk of the rank's boxes at a time
-            meets = ((lo[others][:, None, :] < ghi[None, a:a + 512, :])
-                     & (hi[others][:, None, :] > glo[None, a:a + 512, :])).all(axis=2)
-            needed |= meets.any(axis=1)
-        out[rank] = others[needed]
+        out[rank] = np.unique(second[owner[first] == rank])
     return out
 
 
@@ -442,7 +443,8 @@ def _halo(amr, tables, owner, mine, boxes, names, device):
     from tack import communication as tc
 
     world = amr.world
-    needs = _needs(amr, tables, owner)
+    with device:
+        needs = _needs(amr, tables, owner)
     blocks = tc.Blocks([device], world)
     place = {int(g): k for k, g in enumerate(mine)}
     outgoing = {world.rank: {}}
