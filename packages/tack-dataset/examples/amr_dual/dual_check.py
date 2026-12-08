@@ -29,9 +29,19 @@ def report(label, tri, pos):
     edges = np.sort(np.concatenate([good[:, [0, 1]], good[:, [1, 2]], good[:, [2, 0]]]), axis=1)
     _, counts = np.unique(edges, axis=0, return_counts=True)
     a, b, c = pos[good[:, 0]], pos[good[:, 1]], pos[good[:, 2]]
-    area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1).sum()
+    areas = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    area = areas.sum()
+    # Duplicates (the same three points, any order), zero-area triangles of distinct
+    # points, and orientation: an edge two triangles share is walked once each way.
+    duplicates = len(good) - len(np.unique(np.sort(good, axis=1), axis=0))
+    flat = int((areas <= 1e-12 * max(area, 1e-300)).sum())
+    directed = np.concatenate([good[:, [0, 1]], good[:, [1, 2]], good[:, [2, 0]]])
+    _, once = np.unique(directed, axis=0, return_counts=True)
+    same_way = int((once > 1).sum())
     print(f"  {label}: {len(good)} triangles ({int(degenerate.sum())} degenerate dropped), "
-          f"open edges {int((counts == 1).sum())}, non-manifold {int((counts > 2).sum())}, area {area:.6g}")
+          f"open edges {int((counts == 1).sum())}, non-manifold {int((counts > 2).sum())}, "
+          f"duplicates {duplicates}, zero-area {flat}, edges walked the same way twice "
+          f"{same_way}, area {area:.6g}")
 
 def merged(tri, pos):
     """Points merged by position (rounded), as VTK's clean would."""
