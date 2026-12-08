@@ -29,7 +29,6 @@ import numpy as np
 import tack
 from tack import arrays
 from tack.algorithms import exclusive_scan
-from tack.dataset.algorithms._amr_probe import _tables
 
 __all__ = ["dual_grid"]
 
@@ -43,21 +42,22 @@ class _Snap:
     cell-index box and its cells' start, and each level's width in halves of the
     finest level's cells, for snapping a position to the finest leaf holding it."""
 
-    def __init__(self, amr, tables, device, idt):
+    def __init__(self, amr, tables, slot_start, device, idt):
+        """``tables``: every rank's boxes (`_hierarchy_tables`); ``slot_start``: where
+        each box's cells start in this rank's arrays (its own boxes and the halo's),
+        -1 for a box it does not have."""
         nlevels = amr.num_levels
         scale = np.ones((nlevels, 3), np.int64)
         for level in range(nlevels - 2, -1, -1):
             scale[level] = scale[level + 1] * np.asarray(amr.ratios[level], np.int64)
-        starts = np.asarray(tables["lvl_start"], np.int64)
-        counts = np.diff(np.concatenate([starts, [len(tables["cell_start"])]]))
         with device:
             for name in ("lvl_lo", "bin_size", "bin_dims", "bin_start", "offsets", "bin_ids",
-                         "box_lo", "box_hi", "cell_start"):
+                         "box_lo", "box_hi"):
                 setattr(self, name, tack.array(np.ascontiguousarray(
                     tables[name], idt.numpy_dtype).reshape(-1), idt))
+            self.slot_start = tack.array(np.asarray(slot_start).astype(idt.numpy_dtype), idt)
             self.scale = tack.array(scale.reshape(-1).astype(idt.numpy_dtype), idt)
-            self.box_level = tack.array(np.repeat(np.arange(nlevels), counts).astype(np.int32),
-                                        tack.i32)
+            self.box_level = tack.array(np.asarray(tables["box_level"], np.int32), tack.i32)
         self.nlevels = nlevels
 
     @tack.func
@@ -107,8 +107,8 @@ class _Snap:
                 b = self.box_of(level, q0, q1, q2)
                 if b >= 0:
                     done = 1
-                    c = self.cell_start[b] + self.local(b, q0, q1, q2)
-                    if (tack.i32(marks[c]) & _NOT_LEAF) == 0:
+                    c = self.slot_start[b] + self.local(b, q0, q1, q2)
+                    if self.slot_start[b] >= 0 and (tack.i32(marks[c]) & _NOT_LEAF) == 0:
                         g = c
                         found = level
         return g, found
@@ -135,9 +135,11 @@ def _snap_from(snap, marks, level, c0, c1, c2, hint):
     found = hint
     if b >= 0:
         found = b
-        c = snap.cell_start[b] + snap.local(b, c0, c1, c2)
-        mark = tack.i32(marks[c])
-        if (mark & _NOT_LEAF) == 0:
+        c = snap.slot_start[b] + snap.local(b, c0, c1, c2)
+        mark = tack.i32(marks[c]) if snap.slot_start[b] >= 0 else _NOT_LEAF
+        if snap.slot_start[b] < 0:
+            g = 0 * c0 - 1                   # a box this rank has not got: no leaf
+        elif (mark & _NOT_LEAF) == 0:
             g = c
             at = level
         elif (mark & 8) != 0:
@@ -157,8 +159,8 @@ def _snap_from(snap, marks, level, c0, c1, c2, hint):
             q2 = x2 // (2 * snap.scale[3 * coarser + 2])
             k = snap.box_of(coarser, q0, q1, q2)
             if k >= 0:
-                c = snap.cell_start[k] + snap.local(k, q0, q1, q2)
-                if (tack.i32(marks[c]) & _NOT_LEAF) == 0:
+                c = snap.slot_start[k] + snap.local(k, q0, q1, q2)
+                if snap.slot_start[k] >= 0 and (tack.i32(marks[c]) & _NOT_LEAF) == 0:
                     g = c
                 at = coarser                 # found its level: a leaf there or none
             coarser -= 1
@@ -231,7 +233,7 @@ def _leaf_duals(snap, marks, g, b, level, q0, q1, q2, write, starts, connectivit
                 at = tack.i32(-1)
                 if (c0 >= lo0 and c0 < lo0 + nx and c1 >= lo1 and c1 < lo1 + ny
                         and c2 >= lo2 and c2 < lo2 + nz):
-                    w = snap.cell_start[b] + (c0 - lo0) + nx * ((c1 - lo1) + ny * (c2 - lo2))
+                    w = snap.slot_start[b] + (c0 - lo0) + nx * ((c1 - lo1) + ny * (c2 - lo2))
                     if (tack.i32(marks[w]) & _NOT_LEAF) == 0:
                         v = w
                         at = level
@@ -262,20 +264,20 @@ def _leaf_duals(snap, marks, g, b, level, q0, q1, q2, write, starts, connectivit
 
 
 @tack.kernel
-def _duals(snap, marks, row_box, rows, nrows, write, starts, counts, connectivity, crossed,
-           u, value):
-    # The CPU's: a thread a row of a box (``row_box`` its box, ``rows`` each box's first
-    # row), its cells along x in turn, each leaf's dual cells by _leaf_duals.
+def _duals(snap, marks, row_box, row_local, nrows, write, starts, counts, connectivity,
+           crossed, u, value):
+    # The CPU's: a thread a row of a box (``row_box`` its box, ``row_local`` the row in
+    # it), its cells along x in turn, each leaf's dual cells by _leaf_duals.
     for t in range(nrows):
         b = row_box[t]
         level = snap.box_level[b]
         nx = snap.box_hi[3 * b] - snap.box_lo[3 * b]
         ny = snap.box_hi[3 * b + 1] - snap.box_lo[3 * b + 1]
-        row = t - rows[b]
+        row = row_local[t]
         q1 = snap.box_lo[3 * b + 1] + row % ny
         q2 = snap.box_lo[3 * b + 2] + row // ny
-        first = snap.cell_start[b] + nx * row
-        corners = tack.local_array_like(snap.cell_start, 8)
+        first = snap.slot_start[b] + nx * row
+        corners = tack.local_array_like(snap.slot_start, 8)
         for i in range(nx):
             g = first + i
             kept = 0 * g
@@ -289,7 +291,8 @@ def _duals(snap, marks, row_box, rows, nrows, write, starts, counts, connectivit
 
 
 @tack.kernel
-def _duals_2d(snap, marks, row_box, rows, nrows, width, write, starts, counts, connectivity,
+def _duals_2d(snap, marks, row_box, row_local, nrows, width, write, starts, counts,
+              connectivity,
               crossed, u, value):
     # A GPU's: a thread a cell, launched over (row, cell in the row), the rows as wide
     # as the widest box, so neighbouring threads take neighbouring cells; threads past
@@ -297,12 +300,12 @@ def _duals_2d(snap, marks, row_box, rows, nrows, width, write, starts, counts, c
     for t, i in tack.ndindex(nrows, width):
         b = row_box[t]
         nx = snap.box_hi[3 * b] - snap.box_lo[3 * b]
-        corners = tack.local_array_like(snap.cell_start, 8)
+        corners = tack.local_array_like(snap.slot_start, 8)
         if i < nx:
             level = snap.box_level[b]
             ny = snap.box_hi[3 * b + 1] - snap.box_lo[3 * b + 1]
-            row = t - rows[b]
-            g = snap.cell_start[b] + nx * row + i
+            row = row_local[t]
+            g = snap.slot_start[b] + nx * row + i
             kept = 0 * g
             if (tack.i32(marks[g]) & _NOT_LEAF) == 0 and (write == 0 or counts[g] > 0):
                 kept = _leaf_duals(snap, marks, g, b, level, snap.box_lo[3 * b] + i,
@@ -314,16 +317,16 @@ def _duals_2d(snap, marks, row_box, rows, nrows, width, write, starts, counts, c
 
 
 @tack.kernel
-def _centres(snap, origin, spacing, row_box, rows, nrows, out):
+def _centres(snap, origin, spacing, row_box, row_local, nrows, out):
     # Each cell's centre, from its box's image, a thread a row of a box.
     for t in range(nrows):
         b = row_box[t]
         nx = snap.box_hi[3 * b] - snap.box_lo[3 * b]
         ny = snap.box_hi[3 * b + 1] - snap.box_lo[3 * b + 1]
-        row = t - rows[b]
+        row = row_local[t]
         j = row % ny
         k = row // ny
-        first = snap.cell_start[b] + nx * row
+        first = snap.slot_start[b] + nx * row
         y = origin[3 * b + 1] + (j + 0.5) * spacing[3 * b + 1]
         z = origin[3 * b + 2] + (k + 0.5) * spacing[3 * b + 2]
         for i in range(nx):
@@ -345,61 +348,223 @@ def _phase(label, began=_BEGAN):
         began[0] = now
 
 
+def _hierarchy_tables(amr, boxes):
+    """Every rank's boxes, in the hierarchy's global order (each level's, rank by rank):
+    each level's bins (`amr._box_bins`) and cell-index bounds, each box's cell-index
+    box, level, and image origin and spacing (gathered from the ranks that hold
+    them). ``boxes`` are this rank's, as ``for level, box in amr`` gives them."""
+    from tack.arrays import UniformCoordinates
+    from tack.dataset.amr import _box_bins
+
+    d = amr.dimension
+    mine = [[] for _ in range(amr.num_levels)]
+    for level, box in boxes:
+        c = box.geometry.values
+        if type(c) is not UniformCoordinates or c.ORIENTED:
+            raise NotImplementedError("the study's dual mesh takes image boxes")
+        mine[level].append((c.ox, c.oy, c.oz, c.sx, c.sy, c.sz))
+    every = amr.world._allgather(mine)
+    tables = {name: [] for name in ("lvl_lo", "bin_size", "bin_dims", "bin_start", "offsets",
+                                    "bin_ids", "box_lo", "box_hi", "box_level", "images")}
+    start = bins = 0
+    for level in range(amr.num_levels):
+        level_boxes = amr._boxes[level]
+        n = len(level_boxes)
+        lo, hi = level_boxes[:, 0].min(axis=0), level_boxes[:, 1].max(axis=0)
+        size, dims, offsets, ids = _box_bins(level_boxes, lo, hi, d)
+        tables["lvl_lo"].append(lo)
+        tables["bin_size"].append(size)
+        tables["bin_dims"].append(dims)
+        tables["bin_start"].append([bins])
+        tables["offsets"].append(offsets + sum(len(x) for x in tables["bin_ids"]))
+        tables["bin_ids"].append(ids + start)
+        tables["box_lo"].append(level_boxes[:, 0])
+        tables["box_hi"].append(level_boxes[:, 1])
+        tables["box_level"].append(np.full(n, level))
+        tables["images"].append(np.asarray([row for part in every for row in part[level]],
+                                           np.float64).reshape(-1, 6))
+        bins += len(offsets)
+        start += n
+    # Per box: rows of a 2D array; per level: flat.
+    return {k: (np.concatenate([np.asarray(v) for v in values])
+                if k in ("box_lo", "box_hi", "images")
+                else np.concatenate([np.ravel(np.asarray(v)) for v in values]))
+            for k, values in tables.items()}
+
+
+def _owners(amr):
+    """Each global box's rank, and this rank's boxes' global ids."""
+    counts = amr.world._allgather([len(list(level)) for level in amr.levels])
+    owner, mine, start = [], [], 0
+    for level in range(amr.num_levels):
+        for rank, part in enumerate(counts):
+            owner.extend([rank] * part[level])
+            if rank == amr.world.rank:
+                mine.extend(range(start, start + part[level]))
+            start += part[level]
+    return np.asarray(owner, np.int64), np.asarray(mine, np.int64)
+
+
+def _needs(amr, tables, owner):
+    """``{rank: global ids}``: which of every rank's boxes each rank needs from the
+    others: a box another rank owns that overlaps one of its boxes grown by one cell
+    of that box's level, compared on the finest level's lattice -- every leaf a seam
+    corner of the rank's own leaves can snap to."""
+    nlevels = amr.num_levels
+    scale = np.ones((nlevels, 3), np.int64)
+    for level in range(nlevels - 2, -1, -1):
+        scale[level] = scale[level + 1] * np.asarray(amr.ratios[level], np.int64)
+    s = scale[tables["box_level"]]
+    lo = tables["box_lo"] * s
+    hi = tables["box_hi"] * s
+    out = {}
+    for rank in range(amr.world.size):
+        theirs = np.flatnonzero(owner == rank)
+        others = np.flatnonzero(owner != rank)
+        if not len(theirs) or not len(others):
+            out[rank] = np.zeros(0, np.int64)
+            continue
+        glo, ghi = lo[theirs] - s[theirs], hi[theirs] + s[theirs]
+        needed = np.zeros(len(others), bool)
+        for a in range(0, len(theirs), 512):          # a chunk of the rank's boxes at a time
+            meets = ((lo[others][:, None, :] < ghi[None, a:a + 512, :])
+                     & (hi[others][:, None, :] > glo[None, a:a + 512, :])).all(axis=2)
+            needed |= meets.any(axis=1)
+        out[rank] = others[needed]
+    return out
+
+
+def _halo(amr, tables, owner, mine, boxes, names, device):
+    """The boxes this rank needs from others (`_needs`), received: ``(ids, marks,
+    {name: values})``, each box's cells one after another in the order of ``ids``;
+    this rank's boxes sent to the ranks that need them, through
+    ``tack.communication`` (one block a rank)."""
+    from tack import communication as tc
+
+    world = amr.world
+    needs = _needs(amr, tables, owner)
+    blocks = tc.Blocks([device], world)
+    place = {int(g): k for k, g in enumerate(mine)}
+    outgoing = {world.rank: {}}
+    for rank in range(world.size):
+        if rank == world.rank:
+            continue
+        send = [int(g) for g in needs[rank] if owner[g] == world.rank]
+        if not send:
+            continue
+        with device:
+            message = {"ids": tack.array(np.asarray(send, np.int64), tack.i64),
+                       "marks": tack.concat([boxes[place[g]][1].ghosts.cells for g in send])}
+            for name in names:
+                message["field " + name] = tack.concat(
+                    [arrays.materialize(boxes[place[g]][1].fields[name].values) for g in send])
+        outgoing[world.rank][rank] = message
+    received = blocks.exchange(outgoing)[world.rank]
+    ids, marks, values = [], [], {name: [] for name in names}
+    for source in sorted(received):
+        message = received[source]
+        ids.append(message["ids"].numpy())
+        marks.append(message["marks"])
+        for name in names:
+            values[name].append(message["field " + name])
+    return (np.concatenate(ids) if ids else np.zeros(0, np.int64), marks, values)
+
+
 def dual_grid(amr, fields=None, crossing=None):
-    """``amr``'s dual mesh (the module's docstring) as a ``DataSet``: the cells'
-    centres as points, their cell fields as point fields (``fields``, all by
-    default), the dual cells as hexahedra. With ``crossing=(name, value)``, only
-    the dual cells whose values of field ``name`` hold ``value``: what a contour at
-    that value needs. Image boxes in 3D, one device, one process."""
+    """``amr``'s dual mesh (the module's docstring) as a ``DataSet``: the cells' centres
+    as points, their cell fields as point fields (``fields``, all by default), the dual
+    cells as hexahedra. With ``crossing=(name, value)``, only the dual cells whose
+    values of field ``name`` hold ``value``: what a contour at that value needs.
+
+    Over ranks (``amr.world``), each rank makes the dual cells its own leaves emit
+    (rule 3: a dual cell's lowest leaf of its finest level), snapping through its
+    own boxes and a halo of the others' boxes its boxes touch (`_halo`): together,
+    every dual cell once. Its points are its own cells' and the halo's centres.
+    Image boxes in 3D, one device a rank."""
     from tack.dataset import shapes
     from tack.dataset.dataset import DataSet, Field
     from tack.dataset.spaces import H1
     from tack.dataset.topology import UnstructuredTopology, uniform_cells
 
-    boxes = [box for _, box in amr]
     if amr.dimension != 3:
         raise NotImplementedError("the study's dual mesh is 3D")
-    tables = _tables(amr, boxes)
-    if tables is None:
-        raise NotImplementedError("the study's dual mesh takes image boxes")
-    first = boxes[0]
-    total_cells = int(np.prod(np.maximum(np.asarray(tables["box_hi"]) - np.asarray(tables["box_lo"]),
-                                         1), axis=1).sum())
+    from tack.runtime.dispatch import as_device, get_backend
+
+    boxes = list(amr)
+    first = boxes[0][1] if boxes else None
+    # A rank with no boxes takes part in every exchange and makes nothing: the
+    # element types and fields are a rank's that has boxes.
+    known = next(k for k in amr.world._allgather(
+        None if first is None else (first.dtype, list(first.fields),
+                                    {n: f.values.dtype for n, f in first.fields.items()}))
+        if k is not None)
+    dtype, field_names, field_types = known
+    names = list(field_names) if fields is None else list(fields)
+    if crossing is not None and crossing[0] not in names:
+        names.append(crossing[0])
+    device = first.device if first is not None else as_device(get_backend())
+    tables = _hierarchy_tables(amr, boxes)
+    owner, mine = _owners(amr)
+    if amr.world.size > 1:
+        halo_ids, halo_marks, halo_values = _halo(amr, tables, owner, mine, boxes, names,
+                                                  device)
+    else:
+        halo_ids, halo_marks, halo_values = np.zeros(0, np.int64), [], {n: [] for n in names}
+    # Slots: this rank's boxes, then the halo's, each box's cells one after another.
+    extent = tables["box_hi"] - tables["box_lo"]
+    cells_of = np.prod(np.maximum(extent, 1), axis=1)
+    slots = np.concatenate([mine, halo_ids]).astype(np.int64)
+    slot_start = np.full(len(owner), -1, np.int64)
+    slot_start[slots] = np.concatenate([[0], np.cumsum(cells_of[slots])[:-1]])
+    total_cells = int(cells_of[slots].sum())
     reach = int(np.abs(np.concatenate([tables["box_lo"], tables["box_hi"]])).max()) * 2 * int(
         np.prod([max(r) for r in amr.ratios]) if amr.ratios else 1) + 2
     # 32-bit indices where every index and snapped position fits: integer arithmetic
     # in 64 bits is emulated on Apple's GPUs.
     idt = tack.i32 if max(total_cells, reach) < 2**31 - 1 else tack.i64
-    with first.device:
+
+    def rows_of(ids):
+        """Each row of cells along x of boxes ``ids``: its box and its row in the box."""
+        per = (extent[ids, 1] * extent[ids, 2]).astype(np.int64)
+        box = np.repeat(ids, per)
+        local = np.arange(int(per.sum()), dtype=np.int64) - np.repeat(
+            np.cumsum(per) - per, per)
+        return (tack.array(box.astype(idt.numpy_dtype), idt),
+                tack.array(local.astype(idt.numpy_dtype), idt), int(per.sum()))
+
+    with device:
         _phase(None)
-        snap = _Snap(amr, tables, first.device, idt)
-        marks = arrays._joined([box.ghosts.cells for box in boxes])
+        snap = _Snap(amr, tables, slot_start, device, idt)
+        own_marks = ([arrays._joined([b.ghosts.cells for _, b in boxes])] if boxes
+                     else [tack.empty((0,), tack.u8)])
+        marks = tack.concat([*own_marks, *halo_marks])
         n = marks.shape[0]
-        counts = tack.empty((n,), tack.i64)
+        joined = {}
+        for name in names:
+            own = ([arrays._joined([arrays.materialize(b.fields[name].values)
+                                    for _, b in boxes])] if boxes
+                   else [tack.empty((0,), field_types[name])])
+            joined[name] = tack.concat([*own, *halo_values[name]])
+        counts = tack.zeros((n,), tack.i64)        # the halo's cells emit nothing
         one = tack.zeros((1,), tack.i64)
-        # Each box's rows of cells along x, for the kernels' threads.
-        extent = np.asarray(tables["box_hi"]) - np.asarray(tables["box_lo"])
-        row_counts = (extent[:, 1] * extent[:, 2]).astype(np.int64)
-        row_starts = np.concatenate([[0], np.cumsum(row_counts)]).astype(np.int64)
-        rows = tack.array(row_starts.astype(idt.numpy_dtype), idt)
-        nrows = int(row_starts[-1])
-        row_box = tack.array(np.repeat(np.arange(len(boxes)), row_counts).astype(idt.numpy_dtype),
-                             idt)
-        width = int(extent[:, 0].max()) if len(boxes) else 1
+        if crossing is None:
+            test = (0, tack.zeros((1,), dtype), 0.0)
+        else:
+            test = (1, joined[crossing[0]], float(crossing[1]))
+        row_box, row_local, nrows = rows_of(mine)
+        width = int(extent[mine, 0].max()) if len(mine) else 1
         # The 2D launch on GPUs; TACK_DUAL_2D runs it on the CPU too (to test it).
-        gpu = first.device.type != "cpu" or bool(os.environ.get("TACK_DUAL_2D"))
+        gpu = device.type != "cpu" or bool(os.environ.get("TACK_DUAL_2D"))
 
         def duals(*args):
+            if not nrows:
+                return
             if gpu:
-                _duals_2d(snap, marks, row_box, rows, nrows, width, *args)
+                _duals_2d(snap, marks, row_box, row_local, nrows, width, *args)
             else:
-                _duals(snap, marks, row_box, rows, nrows, *args)
-        if crossing is None:
-            test = (0, tack.zeros((1,), first.dtype), 0.0)
-        else:
-            test = (1, arrays._joined([box.fields[crossing[0]].values for box in boxes]),
-                    float(crossing[1]))
-        _phase("tables, marks and field joined")
+                _duals(snap, marks, row_box, row_local, nrows, *args)
+
+        _phase("tables, marks and fields joined, the halo exchanged")
         duals(0, one, counts, one, *test)
         _phase("counting pass")
         starts = tack.empty((n,), tack.i64)
@@ -410,22 +575,22 @@ def dual_grid(amr, fields=None, crossing=None):
         _phase("writing pass")
         if total == 0:
             connectivity = tack.empty((0,), tack.i64)
-        # The cells' centres, from each box's image.
-        dtype = first.dtype
-        origin = tack.array(np.ascontiguousarray(tables["box_origin"], dtype.numpy_dtype)
+        # The cells' centres -- this rank's and the halo's -- from each box's image.
+        images = tables["images"]
+        origin = tack.array(np.ascontiguousarray(images[:, 0:3], dtype.numpy_dtype)
                             .reshape(-1), dtype)
-        spacing = tack.array(np.ascontiguousarray(tables["box_spacing"], dtype.numpy_dtype)
+        spacing = tack.array(np.ascontiguousarray(images[:, 3:6], dtype.numpy_dtype)
                              .reshape(-1), dtype)
         positions = tack.empty((n,), tack.vec(3, dtype))
+        all_box, all_local, all_rows = rows_of(slots)
         if n:
-            _centres(snap, origin, spacing, row_box, rows, nrows, positions)
+            _centres(snap, origin, spacing, all_box, all_local, all_rows, positions)
         _phase("centres")
-        cells = total // 8
-        types, offsets = uniform_cells(shapes.HEXAHEDRON, cells, tack.i64)
+        types, offsets = uniform_cells(shapes.HEXAHEDRON, total // 8, tack.i64)
         topology = UnstructuredTopology(types, offsets, connectivity, num_points=n)
-        data = DataSet(topology, positions, dtype=first.dtype, **first._frame())
-        names = list(first.fields) if fields is None else list(fields)
+        frame = first._frame() if first is not None else {}
+        data = DataSet(topology, positions, dtype=dtype, **frame)
         for name in names:
-            values = arrays._joined([box.fields[name].values for box in boxes])
-            data.fields[name] = Field(H1(data), values, first.fields[name].unit)
+            unit = first.fields[name].unit if first is not None else None
+            data.fields[name] = Field(H1(data), joined[name], unit)
     return data
