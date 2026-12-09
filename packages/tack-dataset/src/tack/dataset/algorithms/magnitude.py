@@ -19,16 +19,17 @@ def _magnitudes(values, out):
 
 
 @on_inputs_device
-def magnitude(data, field):
+def magnitude(data, field, level=None):
     """Each vector's length (Viskores' VectorMagnitude): a scalar field in the
     space and unit of ``field``, a vector field or its name. The values convert
     to f32 first, or stay f64, so integer vectors give floating-point lengths.
 
-    Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``):
-    every box at once, a field on the set."""
+    Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``, or
+    one ``level``'s): every box at once, a field on the set, which
+    ``amr.with_field(name, field)`` puts on the boxes."""
     from tack.dataset.box_set import over_box_set
 
-    data = over_box_set(data, [field] if isinstance(field, str) else [])
+    data = over_box_set(data, [field] if isinstance(field, str) else [], level)
     field = _field(data, field)
     if not width_of(field.values):
         raise TypeError("magnitude takes a vector field")

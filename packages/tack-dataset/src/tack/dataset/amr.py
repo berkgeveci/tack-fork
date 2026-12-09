@@ -154,15 +154,74 @@ class AMRDataSet:
         counts = [len(self._boxes[level]) for level in range(self.num_levels)]
         return f"AMRDataSet({self.num_levels} levels, boxes {counts})"
 
-    def box_set(self, fields=None):
+    def box_set(self, fields=None, level=None, level_field=False):
         """This rank's boxes as one ``DataSet`` (``tack.dataset.box_set``): every box's
         cells and points end to end, the fields ``fields`` (all by default) and marks
-        joined, refined and hidden cells masked. Image boxes of 2 or 3 dimensions on
-        one device. The filters that take a hierarchy (``box_set.FILTERS``) run over
-        it; any filter runs over it as over a dataset."""
+        joined, refined and hidden cells masked; one ``level``'s boxes alone, and with
+        ``level_field`` each cell's level as a cell field ``level``. Image boxes of 2
+        or 3 dimensions on one device. The filters that take a hierarchy
+        (``box_set.FILTERS``) run over it; any filter runs over it as over a dataset,
+        and ``with_field`` puts a field of it back on the boxes."""
         from tack.dataset.box_set import box_set
 
-        return box_set(self, fields)
+        return box_set(self, fields, level, level_field)
+
+    def with_field(self, name, field):
+        """This hierarchy with ``field`` added to every box as ``name``: a field on its
+        box set (``box_set()``, every level), as ``magnitude`` or ``cell_centers`` of
+        the hierarchy give one, each box's share a view of its values, so nothing is
+        copied. The boxes keep everything else; the hierarchy's marks and tables are
+        shared."""
+        from tack.dataset.box_set import _parts
+        from tack.dataset.dataset import DataSet, Field
+        from tack.dataset.spaces import H1, Constant, Values
+
+        topology = _parts(self)[0]
+        if field.space.topology is not topology:
+            raise ValueError("with_field takes a field on this hierarchy's box set, every "
+                             "level (amr.box_set()), as a filter of the hierarchy gives it")
+        space = field.space
+        if isinstance(space, Values):
+            on = space.on
+        elif isinstance(space, Constant):
+            on = "cells"
+        elif isinstance(space, H1) and space.order == 1:
+            on = "points"
+        else:
+            raise NotImplementedError(f"with_field takes a field on cells or points, not "
+                                      f"in {type(space).__name__}")
+        if on not in ("cells", "points"):
+            raise NotImplementedError(f"with_field takes a field on cells or points, not "
+                                      f"on {on}")
+        starts = (topology.cell_start if on == "cells" else topology.point_start).numpy()
+        values = field.values
+        levels = [[] for _ in range(self.num_levels)]
+        for k, (level, box) in enumerate(self):
+            count = box.num_cells if on == "cells" else box.num_points
+            start = int(starts[k])
+            if isinstance(space, Values):
+                target = Values(box, on)
+            else:
+                target = Constant(box) if on == "cells" else H1(box)
+            share = Field._assembled(target, values[start:start + count], field.unit)
+            kept = [(n, f) for n, f in box.fields.items() if n != name]
+            made = DataSet._assembled(box.topology, box.geometry, [*kept, (name, share)],
+                                      box.ghosts, box.global_ids, box.origin, box.time,
+                                      box.time_unit)
+            made._sets = box._sets
+            levels[level].append(made)
+        out = AMRDataSet.__new__(AMRDataSet)
+        out.__dict__.update({k: v for k, v in self.__dict__.items()
+                             if not k.startswith(("_box_set", "_advection", "_probe"))})
+        # The same boxes make the same set; what a rank without boxes knows of the
+        # fields gains this one.
+        parts = _parts(self)
+        schema = dict(parts[5])
+        schema[name] = (on, arrays.dtype_of(values), arrays.width_of(values), field.unit,
+                        on if isinstance(space, Values) else None)
+        out._box_set_parts = {None: (*parts[:5], schema)}
+        out.levels = tuple(PartitionedDataSet(pieces, self.world) for pieces in levels)
+        return out
 
     # -- what filters see ------------------------------------------------
 

@@ -32,7 +32,7 @@ def _keep_by_corners(cells, u, lower, upper, all_points, keep):
 
 @on_inputs_device
 def threshold(data, field, lower, upper, all_points=True, fields=None, subdivision=None,
-              tolerance=None):
+              tolerance=None, level=None, level_field=False):
     """The cells whose ``field`` lies in ``[lower, upper]``, with only the points they use.
 
     ``field`` is a scalar field or its name. A cell field (``Constant``, values
@@ -66,16 +66,21 @@ def threshold(data, field, lower, upper, all_points=True, fields=None, subdivisi
 
     Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``):
     every box at once, refined cells left out, one dataset (over MPI ranks, a
-    ``PartitionedDataSet`` of one a rank).
+    ``PartitionedDataSet`` of one a rank). ``level`` takes one level's boxes alone;
+    ``level_field`` gives each kept cell its level, a cell field ``level``.
     """
     from tack.dataset.amr import AMRDataSet
 
     if isinstance(data, AMRDataSet):
         from tack.dataset.partitioned import PartitionedDataSet
 
-        out = threshold(data.box_set(), field, lower, upper, all_points, fields, subdivision,
-                        tolerance)
+        if level_field and fields is not None and "level" not in fields:
+            fields = [*fields, "level"]
+        out = threshold(data.box_set(level=level, level_field=level_field), field, lower,
+                        upper, all_points, fields, subdivision, tolerance)
         return PartitionedDataSet([out], data.world) if data.world.size > 1 else out
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
     lower, upper = (_in_unit_of(_field(data, field), v, "threshold's bounds")
                     for v in (lower, upper))
     field = _field(data, field)
