@@ -183,10 +183,10 @@ def _case(cells, c, e, values, value, invert, cases, remap, marks, hidden):
     # with corners at the value, the record of its pieces as they are once the
     # crossings at those corners are the corners (``_shape_tables``).
     full = (1 << cells.NUM_POINTS) - 1
-    case, at = _cell_case(cells, c, values, value, invert, remap)
-    if _left_out(marks, hidden, e):
-        case = 0 if invert == 0 else full          # hidden or refined: dropped
-        at = 0
+    case = 0 if invert == 0 else full              # hidden or refined: dropped,
+    at = 0                                         # its values not read
+    if not _left_out(marks, hidden, e):
+        case, at = _cell_case(cells, c, values, value, invert, remap)
     record = cases[case]
     if at != 0:
         snapped = cases[(1 << cells.NUM_POINTS) + ((case << cells.NUM_POINTS) | at)]
