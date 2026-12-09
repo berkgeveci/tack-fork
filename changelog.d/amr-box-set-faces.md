@@ -1,3 +1,11 @@
+### Added
+
+- `gradients` (at the cells) and `flow_quantities` take an AMR hierarchy, over its
+  box set: each box's own, bit for bit. With `project` across box faces, an AMR
+  code's velocity on the cells gives its vorticity in three calls, with no seams
+  between sibling boxes. A cell field itself, and gradients at the points, are
+  refused, naming the remedy.
+
 ### Changed
 
 - `project` of an AMR hierarchy's cell values to points reads across box faces

@@ -120,8 +120,8 @@ def test_filters_not_on_the_list_refuse_a_hierarchy_by_name():
     amr = hierarchy(3)
     with pytest.raises(TypeError, match=r"clip\(\) does not take an AMRDataSet.*box_set"):
         td.clip(amr, "p", 1.0)
-    with pytest.raises(TypeError, match=r"gradients\(\) does not take an AMRDataSet"):
-        td.gradients(amr, "p")
+    with pytest.raises(TypeError, match=r"warp\(\) does not take an AMRDataSet"):
+        td.warp(amr, "v")
     with pytest.raises(AttributeError, match=r"does not take an AMRDataSet.*\.fields"):
         _ = amr.fields
     assert not hasattr(amr, "topology")
@@ -412,3 +412,42 @@ def test_contour_of_a_hierarchys_cell_field():
     parts = [td.contour(b, "cp", 1.6) for _, b in moved]
     assert whole.num_cells > 0
     assert _cells_by_corners(whole) == _appended_cells(parts)
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_gradients_and_flow_quantities_of_a_hierarchy_are_the_boxes(d):
+    """``gradients`` of a hierarchy's point field at its cells, and ``flow_quantities``
+    of a vector field's, over its box set, are the boxes' own, bit for bit; so is the
+    gradient of a cell field through its projection across box faces. A cell field
+    itself and gradients at the points are refused, naming the remedy."""
+    amr = hierarchy(d)
+    boxes = _boxes(amr)
+
+    def each(f):
+        return np.concatenate([f(b) for b in boxes])
+
+    np.testing.assert_array_equal(td.gradients(amr, "p").values.numpy(),
+                                  each(lambda b: td.gradients(b, "p").values.numpy()))
+    moved = amr.with_field("grad_v", td.gradients(amr, "v"))
+    np.testing.assert_array_equal(moved.box_set(["grad_v"]).fields["grad_v"].values.numpy(),
+                                  each(lambda b: td.gradients(b, "v").values.numpy()))
+    flow = td.flow_quantities(moved, "grad_v")
+    theirs = [td.flow_quantities(b, td.gradients(b, "v")) for b in boxes]
+    for name in ("divergence", "vorticity", "q_criterion"):
+        np.testing.assert_array_equal(
+            getattr(flow, name).values.numpy(),
+            np.concatenate([getattr(t, name).values.numpy() for t in theirs]))
+    # A cell field through its projection across faces.
+    projected = amr.with_field("cp", td.project(amr, "c", td.H1))
+    np.testing.assert_array_equal(
+        td.gradients(projected, "cp").values.numpy(),
+        np.concatenate([td.gradients(b, "cp").values.numpy() for _, b in projected]))
+    with pytest.raises(ValueError, match="project it to the points first"):
+        td.gradients(amr, "c")
+    with pytest.raises(NotImplementedError, match="at its cells"):
+        td.gradients(amr, "p", at="points")
+    for level in range(amr.num_levels):
+        np.testing.assert_array_equal(
+            td.gradients(amr, "p", level=level).values.numpy(),
+            np.concatenate([td.gradients(b, "p").values.numpy()
+                            for lv, b in amr if lv == level]))

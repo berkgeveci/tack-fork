@@ -38,9 +38,9 @@ __all__ = ["FILTERS", "BoxSetTopology", "box_set"]
 #: The filters that take an ``AMRDataSet``, running over its box set or, for the
 #: hierarchy-aware ones, its own way; each on the list with a test that it gives what
 #: it gives box by box (D5). Any other filter refuses a hierarchy by name.
-FILTERS = ("average_down", "cell_centers", "contour", "entropy", "ghost_cells", "magnitude",
-           "probe", "project", "slice", "slice_plane", "statistics", "threshold",
-           "update_ghosts", "voxelize")
+FILTERS = ("average_down", "cell_centers", "contour", "entropy", "flow_quantities",
+           "ghost_cells", "gradients", "magnitude", "probe", "project", "slice",
+           "slice_plane", "statistics", "threshold", "update_ghosts", "voxelize")
 
 
 class _BoxSetQuads:
