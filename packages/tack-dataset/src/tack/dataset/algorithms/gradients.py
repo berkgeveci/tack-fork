@@ -943,8 +943,10 @@ def gradients(data, field, at="cells", level=None):
     (``amr.box_set()``, or one ``level``'s): each box's own, bit for bit, a field
     on the set that ``amr.with_field`` puts on the boxes. A cell field's gradient is
     zero in each cell, so a hierarchy's cell data goes to the points first, across
-    box faces: ``amr.with_field(name, project(amr, field, H1))``. At the points a
-    point's cells would be its siblings' too, which is to come."""
+    box faces: ``amr.with_field(name, project(amr, field, H1))``. At the points (of a
+    3D hierarchy's point data) a point's cells are found in its level, across box
+    faces, a sibling's cell giving its gradient as the sibling computes it
+    (``_amr_point_gradients``): inside a box, box by box's, bit for bit."""
     from tack.dataset.amr import AMRDataSet
 
     if isinstance(data, AMRDataSet):
@@ -952,16 +954,33 @@ def gradients(data, field, at="cells", level=None):
 
         if not isinstance(field, str):
             raise TypeError("gradients of an AMRDataSet take a field by name")
-        if not isinstance(at, str) or at != "cells":
-            raise NotImplementedError(
-                "gradients of an AMRDataSet are at its cells; at the points a point's "
-                "cells are in sibling boxes too")
-        data = over_box_set(data, [field], level)
-        if _on_cells_alone(_field(data, field).space):
+        if not isinstance(at, str) or at not in ("cells", "points"):
+            raise ValueError("gradients of an AMRDataSet are at 'cells' or 'points'")
+        amr = data
+        data = over_box_set(amr, [field], level)
+        source = _field(data, field)
+        if _on_cells_alone(source.space):
             raise ValueError(
                 f"{field!r} is on the cells, whose gradient is zero in each: project it to "
                 f"the points first, across box faces, with amr.with_field(name, "
                 f"td.project(amr, {field!r}, td.H1))")
+        if at == "points":
+            # Across box faces within each level (_amr_point_gradients, the plan's D7).
+            if amr.dimension != 3:
+                raise NotImplementedError("gradients at the points of a 2D AMRDataSet")
+            if not (isinstance(source.space, H1) and source.space.order == 1):
+                raise NotImplementedError(
+                    "gradients at the points of an AMRDataSet take point data (order-1 H1)")
+            from tack.dataset.algorithms._amr_point_gradients import point_gradients
+
+            whole = amr.box_set([field]) if level is not None else data
+            values = point_gradients(amr, whole, _field(whole, field).values)
+            if level is not None and data.num_points:
+                first = next(k for k, (lv, _) in enumerate(amr) if lv == level)
+                start = int(whole.topology.point_start.numpy()[first])
+                values = values[start:start + data.num_points]
+            unit = units.derived(units.delta(source.unit), (data.unit, -1))
+            return Field(Values(data, "points"), values, unit)
     elif level is not None:
         raise ValueError("level is for an AMRDataSet")
     field = _with_basis(data, _field(data, field))
