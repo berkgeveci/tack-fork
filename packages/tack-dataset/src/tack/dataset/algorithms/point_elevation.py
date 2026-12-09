@@ -23,12 +23,21 @@ def _elevations(positions, lx, ly, lz, dx, dy, dz, length2, low, span, out):
 
 
 @on_inputs_device
-def point_elevation(data, low_point=(0, 0, 0), high_point=(0, 0, 1), range=(0.0, 1.0)):
+def point_elevation(data, low_point=(0, 0, 0), high_point=(0, 0, 1), range=(0.0, 1.0),
+                    level=None):
     """Each geometry value's position along the line from ``low_point`` to
     ``high_point``, clamped to it and mapped to ``range`` (VTK's
     vtkElevationFilter, Viskores' PointElevation): a field in the geometry's
     space. The two points are world positions, taken relative to the dataset's
-    origin in double precision."""
+    origin in double precision.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one
+    ``level``'s): every box at once, each box's own, bit for bit; a field result
+    is on the set, which ``amr.with_field`` puts on the boxes.
+    """
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [], level)
     low = np.asarray(low_point, float) - np.asarray(data.origin)
     direction = np.asarray(high_point, float) - np.asarray(data.origin) - low
     length2 = float(direction @ direction)

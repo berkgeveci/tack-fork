@@ -23,7 +23,7 @@ _RANGE = "__tack_isovolume__"
 
 @on_inputs_device
 def isovolume(data, by, lower, upper, fields=None, subdivision=None, tolerance=None,
-              exact=True):
+              exact=True, level=None, level_field=False):
     """The part of ``data`` where ``by`` -- point data (a field or its name) or an
     implicit function (``tack.dataset.implicit``) -- lies in ``[lower, upper]``:
     ParaView's Iso Volume. It is ``clip`` at ``lower`` and then, of what that keeps,
@@ -48,7 +48,26 @@ def isovolume(data, by, lower, upper, fields=None, subdivision=None, tolerance=N
     sub-edges the first clip left, between a lattice point and the other or the
     first end's crossing; one on an edge to a clip's centroid point (an average of
     crossings, which a hexahedron's, wedge's or pyramid's case may add) is on the
-    straight line, as a single clip's centroid is."""
+    straight line, as a single clip's centroid is.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one ``level``'s; with
+    ``level_field`` each output cell's level, a cell field ``level``): one dataset,
+    whose cells are the boxes' outputs' cells; over MPI ranks a
+    ``PartitionedDataSet``, one dataset a rank.
+    """
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        import functools
+
+        from tack.dataset.algorithms.contour import _of_hierarchy
+
+        run = functools.partial(isovolume, subdivision=subdivision, tolerance=tolerance,
+                                exact=exact)
+        return _of_hierarchy(run, data, by if isinstance(by, str) else None,
+                             (by, lower, upper), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
     from tack.dataset.algorithms.subdivide import split_by_range, subdivides
     from tack.dataset.ghosts import visible
     from tack.dataset.polyhedra import PolygonalTopology, PolyhedralTopology

@@ -438,7 +438,7 @@ def _on_boundary(data, fields):
 
 
 @on_inputs_device
-def extract_surface(data, faces=None, fields=None):
+def extract_surface(data, faces=None, fields=None, level=None, level_field=False):
     """The ``faces`` -- a face ``Set`` (as ``boundary_faces`` returns), a set's name
     in ``data.sets``, or face ids (a field or an array); by default the boundary
     (``boundary_faces``), VTK's external faces -- as a dataset on the points they use: a 3D
@@ -474,7 +474,34 @@ def extract_surface(data, faces=None, fields=None):
     pieces is between them and dropped. On pieces with ghost cells no such face
     is on a boundary, and each piece's surface is its own, its ghost faces
     marked. The surface's points are owned once (``generate_global_ids`` marks
-    them where the pieces had no ghost cells)."""
+    them where the pieces had no ghost cells).
+
+    Of an ``AMRDataSet``, its boxes' surfaces (each box's open faces, refined cells
+    left out) over its box set (``amr.box_set()``, or one ``level``'s; with
+    ``level_field`` each face's level), one dataset; each group of same-shaped boxes
+    stacked into one structured grid, so the open faces are found by index. A box
+    set itself, given with no ``faces``, goes the same way.
+    """
+    from tack.dataset.amr import AMRDataSet
+    from tack.dataset.box_set import BoxSetTopology
+
+    if isinstance(data, AMRDataSet):
+        if faces is not None:
+            raise TypeError("extract_surface of an AMRDataSet takes its boxes' surfaces; "
+                            "choose faces of its box set (amr.box_set()) instead")
+        from tack.dataset.algorithms.contour import _of_hierarchy
+
+        return _of_hierarchy(extract_surface, data, None, (), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
+    if (faces is None and isinstance(getattr(data, "topology", None), BoxSetTopology)
+            and data.topology.dimension == 3):
+        # Each group of same-shaped boxes stacked into a structured grid, its boxes
+        # apart by hidden layers, so _masked_grid_surface finds the open faces by
+        # index; the groups' surfaces appended (box_set.by_groups).
+        from tack.dataset.box_set import by_groups
+
+        return by_groups(extract_surface, data, fields=fields, stack=fields)
     from tack.dataset.ghosts import refuse_hidden, visible
     from tack.dataset.partitioned import PartitionedDataSet
 

@@ -540,7 +540,7 @@ def _set_kind(scanned, kind, starts):
 
 @on_inputs_device
 def clip(data, by, value=0.0, inside=False, fields=None, subdivision=None, tolerance=None,
-         exact=True):
+         exact=True, level=None, level_field=False):
     """The part of ``data`` where ``by`` -- point data (a field or its name) or an
     implicit function (``tack.dataset.implicit``) -- is at or above ``value``, or
     with ``inside`` below it: Viskores' ClipWithField and (``value`` 0)
@@ -602,7 +602,25 @@ def clip(data, by, value=0.0, inside=False, fields=None, subdivision=None, toler
     them, where a linear sub-face lies against a curved face. The cut's points
     on sub-cells' edges are where the field takes the value along them
     (``exact``, as ``contour``'s), or with ``exact=False`` where the line
-    between the lattice values does."""
+    between the lattice values does.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one ``level``'s; with
+    ``level_field`` each output cell's level, a cell field ``level``): one dataset,
+    whose cells are the boxes' outputs' cells; over MPI ranks a
+    ``PartitionedDataSet``, one dataset a rank.
+    """
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        import functools
+
+        from tack.dataset.algorithms.contour import _of_hierarchy
+
+        run = functools.partial(clip, subdivision=subdivision, tolerance=tolerance, exact=exact)
+        return _of_hierarchy(run, data, by if isinstance(by, str) else None,
+                             (by, value, inside), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
     from tack.dataset.ghosts import visible
     from tack.dataset.polyhedra import PolygonalTopology, PolyhedralTopology
 
