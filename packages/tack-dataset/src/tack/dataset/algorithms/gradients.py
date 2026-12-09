@@ -979,8 +979,6 @@ def gradients(data, field, at="cells", level=None):
                 f"td.project(amr, {field!r}, td.H1))")
         if at == "points":
             # Across box faces within each level (_amr_point_gradients, the plan's D7).
-            if amr.dimension != 3:
-                raise NotImplementedError("gradients at the points of a 2D AMRDataSet")
             if not (isinstance(source.space, H1) and source.space.order == 1):
                 raise NotImplementedError(
                     "gradients at the points of an AMRDataSet take point data (order-1 H1)")

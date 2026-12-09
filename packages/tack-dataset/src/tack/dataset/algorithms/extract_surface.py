@@ -28,7 +28,7 @@ from tack.dataset.topology import (
     _row_points,
     _same_key,
 )
-from tack.runtime.dispatch import on_inputs_device
+from tack.runtime.dispatch import get_backend, on_inputs_device
 
 __all__ = ['extract_surface']
 
@@ -170,6 +170,58 @@ def _open_grid_faces(cells, marks, face_starts, point_starts, types, offsets, co
                     p += n
 
 
+# Cells a CPU thread counts and writes together (_open_grid_batch_counts): their
+# faces' totals are kept a batch, not a cell.
+_GRID_BATCH = 256
+
+
+@tack.func
+def _grid_cell(cells, e):
+    # Cell ``e`` of a structured grid's view, by its (i, j, k), x fastest.
+    return [e % cells.cx, (e // cells.cx) % cells.cy, e // (cells.cx * cells.cy)]
+
+
+@tack.kernel
+def _open_grid_batch_counts(cells, marks, n, batch, faces, points):
+    # _open_grid_face_counts a batch of cells at a time, in id order: each batch's
+    # faces and their points.
+    for b in range(faces.shape[0]):
+        nf = 0
+        npts = 0
+        for e in range(b * batch, min(n, b * batch + batch)):
+            if (tack.i32(marks[e]) & 40) == 0:
+                c = _grid_cell(cells, e)
+                for k in range(cells.NUM_FACES):
+                    if _open_grid_side(cells, c, k, marks):
+                        nf += 1
+                        npts += _row_points(_face_row(cells, c, k))
+        faces[b] = nf
+        points[b] = npts
+
+
+@tack.kernel
+def _open_grid_batch_faces(cells, marks, n, batch, face_starts, point_starts, types, offsets,
+                           connectivity, owners):
+    # _open_grid_faces a batch of cells at a time, from the batch's starts.
+    for b in range(face_starts.shape[0]):
+        at = face_starts[b]
+        p = point_starts[b]
+        for e in range(b * batch, min(n, b * batch + batch)):
+            if (tack.i32(marks[e]) & 40) == 0:
+                c = _grid_cell(cells, e)
+                for k in range(cells.NUM_FACES):
+                    if _open_grid_side(cells, c, k, marks):
+                        row = _face_row(cells, c, k)
+                        m = _row_points(row)
+                        types[at] = tack.u8(_row_kind(row))
+                        offsets[at] = p
+                        for j in range(m):
+                            connectivity[p + j] = row[j]
+                        owners[at] = e
+                        at += 1
+                        p += m
+
+
 def _masked_grid_surface(data, marks, fields):
     """``_masked_surface`` of a structured grid of hexahedra with no field on its faces:
     the same faces, in the same order, on the same points, each cell's neighbours
@@ -178,21 +230,33 @@ def _masked_grid_surface(data, marks, fields):
     see ``test_masked_grid_surface_is_the_derived_faces_one``)."""
     n = data.num_cells
     idt = data.id_dtype
-    face_counts = tack.empty((n,), tack.i32)
-    point_counts = tack.empty((n,), tack.i32)
     group = next(g for g in data.launch_groups("cells", []) if g.count)
     cells = data.domain_view("cells", group)
-    _open_grid_face_counts(cells, marks, face_counts, point_counts)
     odt = id_types.for_output(data, 24 * n)
-    face_starts = tack.empty((n,), odt)
-    point_starts = tack.empty((n,), odt)
-    count = exclusive_scan(face_counts, face_starts, n) if n else 0
-    length = exclusive_scan(point_counts, point_starts, n) if n else 0
+    # On the CPU a batch of cells a thread, its totals kept, not each cell's: two
+    # counts a cell and their scans were most of a large grid's time (AMR-Wind's box
+    # set, 183M cells). A GPU keeps a cell a thread.
+    batched = not get_backend().supports_workgroups
+    m = -(-n // _GRID_BATCH) if batched else n
+    face_counts = tack.empty((m,), tack.i32)
+    point_counts = tack.empty((m,), tack.i32)
+    if batched:
+        if n:
+            _open_grid_batch_counts(cells, marks, n, _GRID_BATCH, face_counts, point_counts)
+    else:
+        _open_grid_face_counts(cells, marks, face_counts, point_counts)
+    face_starts = tack.empty((m,), odt)
+    point_starts = tack.empty((m,), odt)
+    count = exclusive_scan(face_counts, face_starts, m) if m else 0
+    length = exclusive_scan(point_counts, point_starts, m) if m else 0
     types = tack.empty((count,), tack.u8)
     offsets = tack.empty((count + 1,), odt)
     connectivity = tack.empty((length,), odt)
     owners = tack.empty((count,), idt)
-    if count:
+    if count and batched:
+        _open_grid_batch_faces(cells, marks, n, _GRID_BATCH, face_starts, point_starts, types,
+                               offsets, connectivity, owners)
+    elif count:
         _open_grid_faces(cells, marks, face_starts, point_starts, types, offsets, connectivity,
                          owners)
     _close(offsets, count, length)

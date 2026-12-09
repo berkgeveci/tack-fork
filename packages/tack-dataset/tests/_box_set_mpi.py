@@ -98,21 +98,20 @@ def main():
             for part in comm.allgather(mine_points):
                 every.update(part)
             assert every == by_box(alone), (d, deal)
-            # Gradients at the points of a 3D hierarchy, across box faces (siblings'
-            # points on other ranks through the halo): one process's, box for box.
-            if d == 3:
-                def at_points(hierarchy):
-                    values = td.gradients(hierarchy, "p", at="points").values.numpy()
-                    out, at = {}, 0
-                    for level, b in hierarchy:
-                        out[(level, tuple(b.topology.offset))] = values[
-                            at:at + b.num_points].tolist()
-                        at += b.num_points
-                    return out
-                every = {}
-                for part in comm.allgather(at_points(amr)):
-                    every.update(part)
-                assert every == at_points(alone), (d, deal)
+            # Gradients at the points, across box faces (siblings' points or corner
+            # gradients on other ranks through the halo): one process's, box for box.
+            def at_points(hierarchy):
+                values = td.gradients(hierarchy, "p", at="points").values.numpy()
+                out, at = {}, 0
+                for level, b in hierarchy:
+                    out[(level, tuple(b.topology.offset))] = values[
+                        at:at + b.num_points].tolist()
+                    at += b.num_points
+                return out
+            every = {}
+            for part in comm.allgather(at_points(amr)):
+                every.update(part)
+            assert every == at_points(alone), (d, deal)
             # Gradients at the cells: each rank's boxes' own.
             grads = td.gradients(amr, "p").values.numpy()
             mine_boxes = [b for _, b in amr]

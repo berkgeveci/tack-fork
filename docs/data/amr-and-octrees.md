@@ -152,11 +152,17 @@ what it gives box by box:
   `cell_geometry`, `cell_quality`, `project`, `gradients`, `flow_quantities`.
   Each gives a field on the box set, which `amr.with_field` puts on the boxes.
 - **New geometry:** `threshold`, `contour`, `slice`, `slice_plane`, `clip`,
-  `isovolume`, `extract_surface`. Each gives one dataset (one a rank over MPI),
-  with each cell's level on request (`level_field=True`). `extract_surface` of a
-  3D hierarchy is its boundary: the faces whose cell beyond is in no box of their
-  level or a coarser one, not those between sibling boxes or around refined
-  regions; `each_box=True` gives every box's own surface.
+  `isovolume`, `extract_surface`, `tetrahedralize`, `subdivide`, `mask`,
+  `mask_points`. Each gives one dataset (one a rank over MPI), with each cell's
+  level on request (`level_field=True`).
+  - `extract_surface` of a 3D hierarchy is its boundary: the faces whose cell
+    beyond is in no box of their level or a coarser one, not those between sibling
+    boxes or around refined regions; `each_box=True` gives every box's own surface.
+  - `tetrahedralize` splits each box's hexahedra in 5 by their parity in the box's
+    level, as each box alone splits them.
+  - `subdivide` cuts each box as it is alone and joins the results, box after box.
+  - `mask` and `mask_points` take every n-th cell or point of the box set, its
+    boxes' end to end (of each rank's set, over MPI), not every n-th of each box.
 
 `statistics`, `entropy`, `probe`, `voxelize`,
 `ghost_cells`, `update_ghosts` and `average_down` their own way. Any other
@@ -206,12 +212,11 @@ vorticity = td.flow_quantities(amr, "grad_u").vorticity
 ```
 
 `gradients` of a cell field itself is refused (it is zero in each cell).
-Gradients at the points of a 3D hierarchy's point data read across box faces as
-projection does: a point's cells are found in its level, and a sibling's cell
-gives its gradient at the point as the sibling computes it, so boxes sharing a
-point give it one gradient. Inside a box it is box by box's, bit for bit; where
-every cell around a point is in its level, a ghost layer's. A 2D hierarchy's
-gradients at the points are refused for now.
+Gradients at the points of a hierarchy's point data, in 2D and 3D, read across
+box faces as projection does: a point's cells are found in its level, and a
+sibling's cell gives its gradient at the point as the sibling computes it, so
+boxes sharing a point give it one gradient. Inside a box it is box by box's, bit
+for bit; where every cell around a point is in its level, a ghost layer's.
 
 `contour` and `slice` stack each group of same-shaped boxes into one
 structured grid, the layers of cells between boxes hidden, so flying edges runs

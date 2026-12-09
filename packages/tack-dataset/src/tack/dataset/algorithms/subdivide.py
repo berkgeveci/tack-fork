@@ -1401,7 +1401,7 @@ def _taken(field, parent, refined):
 
 
 @on_inputs_device
-def subdivide(data, level=None, fields=None):
+def subdivide(data, level=None, fields=None, level_field=False):
     """``data``'s cells cut into ``level`` steps along each parametric axis -- linear
     hexahedra, quads or lines on each cell's lattice -- and its fields evaluated at
     the lattice points: a curved or high-order dataset as a linear one, as VTK's
@@ -1410,7 +1410,19 @@ def subdivide(data, level=None, fields=None):
     geometry and fields. A lattice point shared by cells is one point, its value
     computed once (on an ``L2`` geometry each cell's points are its own). ``H1`` and ``L2`` fields become point data (an ``L2`` field's
     value at a shared point from one of its cells); cell fields go to every
-    sub-cell of their cell. Segments, quads, pixels, hexahedra and voxels."""
+    sub-cell of their cell. Segments, quads, pixels, hexahedra and voxels.
+
+    Of an ``AMRDataSet``: each box cut as it is alone, the results joined into one
+    dataset, box after box (a box set has no faces to number shared lattice points
+    by); ``level`` stays the subdivision's, and ``level_field`` gives each new cell
+    its box's level; over MPI ranks one dataset a rank.
+    """
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        return _subdivided_hierarchy(data, level, fields, level_field)
+    if level_field:
+        raise ValueError("level_field is for an AMRDataSet")
     names = selected(data, fields)
     level = default_level(data, *(data.fields[name] for name in names)) if level is None \
         else int(level)
@@ -1537,3 +1549,27 @@ def split_by_range(data, field, lower, upper, subdivision, tolerance, fields, cu
         part.fields.pop(name, None)
     part = _seam_marked(part)
     return PartitionedDataSet([_keep_cells(data, whole, fields), part])
+
+
+def _subdivided_hierarchy(amr, level, fields, level_field):
+    """``subdivide`` of each of the hierarchy's boxes, joined box after box
+    (``box_set.appended``), each new cell's level a cell field ``level`` on request;
+    one dataset a rank."""
+    from tack.dataset.box_set import _nothing_cut, appended
+    from tack.dataset.dataset import Field
+    from tack.dataset.partitioned import PartitionedDataSet
+    from tack.dataset.spaces import Constant
+
+    carried = None if fields is None else [n for n in fields if n != "level"]
+    pieces = []
+    for box_level, box in amr:
+        piece = subdivide(box, level, carried)
+        if level_field:
+            piece.fields["level"] = Field(Constant(piece), tack.full(
+                (piece.num_cells,), box_level, tack.i32))
+        pieces.append(piece)
+    out = appended(pieces)
+    if out is None:                     # a rank without boxes: an empty dataset
+        names = None if fields is None else list(fields)
+        out = _nothing_cut(amr.box_set(carried), names)
+    return PartitionedDataSet([out], amr.world) if amr.world.size > 1 else out

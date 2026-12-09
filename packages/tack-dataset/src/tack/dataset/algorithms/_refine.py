@@ -124,6 +124,28 @@ def _parity_tets(cells, even, odd, shift, starts, connectivity, sources, marks, 
 
 
 @tack.kernel
+def _box_parity_tets(cells, even, odd, parity, starts, connectivity, sources, marks, hidden):
+    # _parity_tets of an AMR box set's group of boxes: each cell's parity in its
+    # level, its box's lower corner's (``parity``, a box set's box) plus its own
+    # (i, j, k) in the box, as the box alone takes it.
+    for c in cells:
+        e = cells.entity_id(c)
+        if not _left_out(marks, hidden, e):
+            at = starts[e]
+            b = cells.boxes[c[2] // cells.cz]
+            flip = (c[0] + c[1] + c[2] % cells.cz + parity[b]) % 2
+            for t in range(5):
+                r = 4 * t
+                if flip == 0:
+                    _emit(cells, c, connectivity, at + t, even[r], even[r + 1], even[r + 2],
+                          even[r + 3])
+                else:
+                    _emit(cells, c, connectivity, at + t, odd[r], odd[r + 1], odd[r + 2],
+                          odd[r + 3])
+                sources[at + t] = e
+
+
+@tack.kernel
 def _cone_tets(cells, rank, starts, connectivity, sources, marks, hidden):
     # Each cell as the cone from its corner of smallest rank (its point's id, or
     # global id) over the faces without it, a quadrilateral face split from its
@@ -493,10 +515,16 @@ def _tetrahedra(data, fields, averages=False):
     ``data.num_points + k`` (``None`` without polyhedra): for a caller that folds
     them back onto the input's points, as a finite element assembly on the
     tetrahedra does."""
+    from tack.dataset.box_set import BoxSetTopology
     from tack.dataset.topology import StructuredTopology
 
     n = data.num_cells
     structured = isinstance(data.topology, StructuredTopology)
+    # An AMR box set's boxes are structured grids, each split in 5 by the parity in
+    # its level (its lower corner's, box_lo), as the box alone is.
+    boxes = (isinstance(data.topology, BoxSetTopology) and data.topology.dimension == 3
+             and getattr(data.topology, "box_lo", None) is not None)
+    structured = structured or boxes
     if structured and data.topology.dimension != 3:
         groups, per = [], {}
     elif structured:
@@ -531,10 +559,16 @@ def _tetrahedra(data, fields, averages=False):
     ids_ = data.global_ids
     rank = ids_.points if ids_ is not None and ids_.points is not None else \
         CountingArray(data.num_points, dtype=tack.i64)
-    shift = sum(data.topology.offset) % 2 if structured else 0
+    shift = sum(data.topology.offset) % 2 if structured and not boxes else 0
+    if boxes:
+        parity = tack.array((np.asarray(data.topology.box_lo, np.int64).sum(axis=1) % 2)
+                            .astype(np.int32), tack.i32)
     for group in groups:
         view = data.domain_view("cells", group)        # with the corners' positions
-        if structured:
+        if boxes:
+            _box_parity_tets(view, _table("even tets", _EVEN_TETS), _table("odd tets", _ODD_TETS),
+                             parity, starts, connectivity, sources, marks, hidden)
+        elif structured:
             _parity_tets(view, _table("even tets", _EVEN_TETS), _table("odd tets", _ODD_TETS),
                          shift, starts, connectivity, sources, marks, hidden)
         else:

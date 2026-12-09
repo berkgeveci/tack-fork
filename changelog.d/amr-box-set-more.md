@@ -1,0 +1,17 @@
+### Added
+
+- `tetrahedralize`, `subdivide`, `mask` and `mask_points` take an AMR hierarchy:
+  `tetrahedralize` over its box set, each box's hexahedra in 5 by their parity in
+  the box's level as the box alone splits them; `subdivide` box by box, joined;
+  `mask` and `mask_points` every n-th cell or point of the box set (of each rank's,
+  over MPI), not of each box.
+- `gradients` at the points of a 2D hierarchy's point data, across box faces, as
+  in 3D.
+
+### Changed
+
+- `extract_surface` of a structured grid with hidden or refined cells (an AMR
+  box set's groups) counts and writes its faces a batch of cells at a time on the
+  CPU, not a cell at a time: the same faces, on AMR-Wind's box set 1.56 s to
+  1.22 s.
+- `AMRDataSet.with_field` no longer waits for the device's queued work.

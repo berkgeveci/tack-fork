@@ -195,7 +195,13 @@ class AMRDataSet:
         if on not in ("cells", "points"):
             raise NotImplementedError(f"with_field takes a field on cells or points, not "
                                       f"on {on}")
-        starts = (topology.cell_start if on == "cells" else topology.point_start).numpy()
+        # From the boxes' sizes on the host: reading the set's starts from the device
+        # waits for every launch queued before (on a GPU, the filter that made the
+        # field), which is not with_field's to wait for.
+        live = np.arange(3) < self.dimension
+        sizes = (np.prod(topology.box_cells, axis=1) if on == "cells" else
+                 np.prod(np.where(live, topology.box_cells + 1, 1), axis=1))
+        starts = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
         values = field.values
         levels = [[] for _ in range(self.num_levels)]
         for k, (level, box) in enumerate(self):
