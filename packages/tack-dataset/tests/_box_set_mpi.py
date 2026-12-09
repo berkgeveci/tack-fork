@@ -112,6 +112,36 @@ def main():
             for part in comm.allgather(at_points(amr)):
                 every.update(part)
             assert every == at_points(alone), (d, deal)
+            # Gradients at the points of a 3D hierarchy, across box faces (siblings'
+            # points on other ranks through the halo): one process's, box for box.
+            if d == 3:
+                def at_points(hierarchy):
+                    values = td.gradients(hierarchy, "p", at="points").values.numpy()
+                    out, at = {}, 0
+                    for level, b in hierarchy:
+                        out[(level, tuple(b.topology.offset))] = values[
+                            at:at + b.num_points].tolist()
+                        at += b.num_points
+                    return out
+                every = {}
+                for part in comm.allgather(at_points(amr)):
+                    every.update(part)
+                assert every == at_points(alone), (d, deal)
+            # The grown box set: every rank's together one process's (each point's
+            # position and values, and each cell's marks and value, sorted).
+            def grown_rows(hierarchy, gather):
+                g = hierarchy.box_set(layers=1)
+                points = np.column_stack([g.positions(), g.fields["p"].values.numpy(),
+                                          g.ghosts.points.numpy()])
+                cells = np.column_stack([g.fields["c"].values.numpy(),
+                                         g.ghosts.cells.numpy()])
+                if gather:
+                    points = np.concatenate(comm.allgather(points))
+                    cells = np.concatenate(comm.allgather(cells))
+                return (points[np.lexsort(points.T[::-1])], cells[np.lexsort(cells.T[::-1])])
+            ours, theirs = grown_rows(amr, True), grown_rows(alone, False)
+            for a, b in zip(ours, theirs):
+                np.testing.assert_array_equal(a, b)
             # Gradients at the cells: each rank's boxes' own.
             grads = td.gradients(amr, "p").values.numpy()
             mine_boxes = [b for _, b in amr]
