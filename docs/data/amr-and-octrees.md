@@ -145,8 +145,8 @@ speed = td.magnitude(amr, "velocity")           # a field on the box set's point
 ```
 
 Some filters take the hierarchy itself: `threshold`, `magnitude`,
-`cell_centers`, `contour`, `slice`, `slice_plane`, `project`, `gradients` (at
-the cells) and `flow_quantities` over its box set, each checked to give what it gives box by box; `statistics`, `entropy`, `probe`, `voxelize`,
+`cell_centers`, `contour`, `slice`, `slice_plane`, `project`, `gradients` and
+`flow_quantities` over its box set, each checked to give what it gives box by box; `statistics`, `entropy`, `probe`, `voxelize`,
 `ghost_cells`, `update_ghosts` and `average_down` their own way. Any other
 filter refuses a hierarchy, by its name: run it on `amr.box_set()`, on each box
 (`for level, box in amr`), or on a level (`amr.levels[k]`). On AMR-Wind's
@@ -193,8 +193,13 @@ amr = amr.with_field("grad_u", td.gradients(amr, "u"))
 vorticity = td.flow_quantities(amr, "grad_u").vorticity
 ```
 
-`gradients` of a cell field itself is refused (it is zero in each cell), and so
-are gradients at the points, whose cells would be in sibling boxes too.
+`gradients` of a cell field itself is refused (it is zero in each cell).
+Gradients at the points of a 3D hierarchy's point data read across box faces as
+projection does: a point's cells are found in its level, and a sibling's cell
+gives its gradient at the point as the sibling computes it, so boxes sharing a
+point give it one gradient. Inside a box it is box by box's, bit for bit; where
+every cell around a point is in its level, a ghost layer's. A 2D hierarchy's
+gradients at the points are refused for now.
 
 `contour` and `slice` stack each group of same-shaped boxes into one
 structured grid, the layers of cells between boxes hidden, so flying edges runs

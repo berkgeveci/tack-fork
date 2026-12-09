@@ -88,6 +88,20 @@ _, b = timed(lambda: [td.flow_quantities(box, td.gradients(
 print(f"  vorticity from velocity (project, gradients, flow_quantities): box set "
       f"{w[0]:.0f} / {w[1]:.0f} ms, box by box {b[0]:.0f} / {b[1]:.0f} ms (first / warm)",
       flush=True)
+# Gradients at the points across faces (step 7): of the seam-free projection, scalar
+# and the velocity's; box by box for comparison.
+moved = amr.with_field("vp", vorticity).with_field(
+    "u", td.project(amr, "velocity", td.H1))
+_, w = timed(lambda: td.gradients(moved, "vp", at="points"))
+mboxes = [box for _, box in moved]
+_, b = timed(lambda: [td.gradients(box, "vp", at="points") for box in mboxes])
+print(f"  gradients at the points (scalar): box set {w[0]:.0f} / {w[1]:.0f} ms, box by box "
+      f"{b[0]:.0f} / {b[1]:.0f} ms (first / warm)", flush=True)
+_, w = timed(lambda: td.flow_quantities(
+    moved.with_field("grad_u", td.gradients(moved, "u", at="points")), "grad_u").vorticity)
+print(f"  vorticity at the points (gradients, flow_quantities): box set {w[0]:.0f} / "
+      f"{w[1]:.0f} ms (first / warm)", flush=True)
+del moved, mboxes
 amr = amr.with_field("vorticity", vorticity)
 boxes = [box for _, box in amr]
 data = amr.box_set([])
