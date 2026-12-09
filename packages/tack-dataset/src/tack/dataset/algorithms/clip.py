@@ -81,11 +81,40 @@ def _cell_case(cells, c, values, value, invert, remap):
     mesh points keeps the cells on one side whole and drops the others, with no
     pieces of no volume between them."""
     full = (1 << cells.NUM_POINTS) - 1
+    # The corners' values, read once for both passes below.
+    corner = tack.local_array_like(values, 8)
+    below = 1
+    over = 1
+    for k in range(cells.NUM_POINTS):
+        v = values[cells.point_id(c, remap[k])]
+        corner[k] = v
+        if not v < value:
+            below = 0
+        if not v > value:
+            over = 0
+    case = 0
+    at = 0
+    if below == 1 or over == 1:
+        # Every corner strictly on one side (no NaN): no corner can be at the value,
+        # which would take all of them within _AT_VALUE of their span of it, so the
+        # case is all or nothing on either side of the clip, as the full test below
+        # gives it.
+        if over == 1:
+            case = full
+    else:
+        case, at = _span_case(cells, corner, value, invert, full)
+    return case, at
+
+
+@tack.func
+def _span_case(cells, corner, value, invert, full):
+    """``_cell_case`` of a cell with corners on both sides of the value, or at it, or
+    NaN: its corners within ``_AT_VALUE`` of their span are at the value."""
     # The span of the finite distances: an infinite or NaN value is above or below
     # by its sign (a NaN below, as the case index always had it), never at the value.
-    span = abs(values[cells.point_id(c, remap[0])] - value) * 0
+    span = abs(corner[0] - value) * 0
     for k in range(cells.NUM_POINTS):
-        a = abs(values[cells.point_id(c, remap[k])] - value)
+        a = abs(corner[k] - value)
         if a - a == 0:
             span = max(span, a)
     # f64 values tell 1 + 1e-10 from 1 (the literal takes the values' precision);
@@ -97,7 +126,7 @@ def _cell_case(cells, c, values, value, invert, remap):
     kept = 0
     other = 0
     for k in range(cells.NUM_POINTS):
-        d = values[cells.point_id(c, remap[k])] - value
+        d = corner[k] - value
         above = 0
         if abs(d) <= near:
             above = 1
@@ -172,6 +201,8 @@ _GROUP = 256
 _CPU_BATCH = 256          # 64, 256 and 1024 within 1 ms on 5M cells (M1 Max)
 # False sends every mesh through the per-cell form (a test compares the two).
 _BATCHES = True
+# False sends structured hexahedra through the general path (a test compares them).
+_STRUCTURED = True
 # Cells a batch's offsets are kept for, within the batch, on a mesh of several
 # shapes (u16 offsets: up to 255 cells of `_MOST` entries before a cell).
 _OFFSET_BATCH = 256
@@ -689,6 +720,16 @@ def clip(data, by, value=0.0, inside=False, fields=None, subdivision=None, toler
     marks, hidden = _masks(data)
     idt = data.id_dtype
     odt = ids.for_output(data, _MOST * n)
+    if _STRUCTURED and n:
+        # Hexahedra numbered along the axes (a structured grid's, a box set's): the
+        # new points numbered by their edges' slots, not by sorting their keys
+        # (_clip_structured); the same output.
+        from tack.dataset.algorithms._clip_structured import clip_structured, steps_of
+
+        steps = steps_of(data, [(g, t) for g, t in groups])
+        if steps is not None:
+            return clip_structured(data, groups, values, value, invert, marks, hidden, idt,
+                                   odt, precision, fields, steps)
     # Each batch of cells' outputs are counted, the batches' totals scanned, and
     # each batch written from its start, its cells in id order, so the output is
     # what counting every cell gave (the cut filters' memory plan, D3). One shape:
