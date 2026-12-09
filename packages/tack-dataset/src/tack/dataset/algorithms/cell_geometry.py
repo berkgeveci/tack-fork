@@ -15,35 +15,62 @@ from tack.runtime.dispatch import on_inputs_device
 __all__ = ['CellGeometry', 'cell_geometry']
 
 
+@tack.func
+def _divergence_geometry(cells, c):
+    """Cell ``c``'s volume and centroid by the divergence theorem over its faces,
+    each walked outward and fanned from its points' mean, taken from the cell's
+    first point so cells far from the origin keep their precision."""
+    origin = cells.side_position(c, 0, 0)
+    six = 0.0
+    weighted = tack.vec3(0.0, 0.0, 0.0)
+    apexes = tack.vec3(0.0, 0.0, 0.0)
+    for k in range(cells.num_faces(c)):
+        size = cells.side_num_points(c, k)
+        apex = tack.vec3(0.0, 0.0, 0.0)
+        for j in range(size):
+            apex += cells.side_position(c, k, j) - origin
+        apex = apex / size
+        apexes += apex
+        for j in range(size):
+            a = cells.side_position(c, k, j) - origin
+            b = cells.side_position(c, k, j + 1 if j + 1 < size else 0) - origin
+            t = a.dot(b.cross(apex))
+            six += t
+            weighted += t * (a + b + apex)
+    centroid = origin + apexes / cells.num_faces(c)
+    if six != 0.0:
+        centroid = origin + weighted / (4.0 * six)
+    # (With no volume to weight by: the mean of its faces' centers of points.)
+    return six / 6.0, centroid
+
+
 @tack.kernel
 def _cell_geometry(cells, volumes, centroids):
     for c in cells:
-        # The divergence theorem over the cell's faces, each walked outward and
-        # fanned from its points' mean, taken from the cell's first point so
-        # cells far from the origin keep their precision.
-        origin = cells.side_position(c, 0, 0)
-        six = 0.0
-        weighted = tack.vec3(0.0, 0.0, 0.0)
-        apexes = tack.vec3(0.0, 0.0, 0.0)
-        for k in range(cells.num_faces(c)):
-            size = cells.side_num_points(c, k)
-            apex = tack.vec3(0.0, 0.0, 0.0)
-            for j in range(size):
-                apex += cells.side_position(c, k, j) - origin
-            apex = apex / size
-            apexes += apex
-            for j in range(size):
-                a = cells.side_position(c, k, j) - origin
-                b = cells.side_position(c, k, j + 1 if j + 1 < size else 0) - origin
-                t = a.dot(b.cross(apex))
-                six += t
-                weighted += t * (a + b + apex)
-        volumes[cells.entity_id(c)] = six / 6.0
-        if six != 0.0:
-            centroids[cells.entity_id(c)] = origin + weighted / (4.0 * six)
-        else:
-            # No volume to weight by: the mean of its faces' centers of points.
-            centroids[cells.entity_id(c)] = origin + apexes / cells.num_faces(c)
+        volume, centroid = _divergence_geometry(cells, c)
+        volumes[cells.entity_id(c)] = volume
+        centroids[cells.entity_id(c)] = centroid
+
+
+@tack.func
+def axis_box(cells, c):
+    """Whether hexahedron ``c`` is a box along the axes: its corners' coordinates
+    equal, exactly, along each axis where a box's are (VTK's corner order) -- what a
+    cell of an image, a rectilinear grid or a box set is, wherever it is held."""
+    p0 = cells.corner_position(c, 0)
+    p1 = cells.corner_position(c, 1)
+    p2 = cells.corner_position(c, 2)
+    p3 = cells.corner_position(c, 3)
+    p4 = cells.corner_position(c, 4)
+    p5 = cells.corner_position(c, 5)
+    p6 = cells.corner_position(c, 6)
+    p7 = cells.corner_position(c, 7)
+    return (p0[0] == p3[0] and p0[0] == p4[0] and p0[0] == p7[0]
+            and p1[0] == p2[0] and p1[0] == p5[0] and p1[0] == p6[0]
+            and p0[1] == p1[1] and p0[1] == p4[1] and p0[1] == p5[1]
+            and p3[1] == p2[1] and p3[1] == p6[1] and p3[1] == p7[1]
+            and p0[2] == p1[2] and p0[2] == p2[2] and p0[2] == p3[2]
+            and p4[2] == p5[2] and p4[2] == p6[2] and p4[2] == p7[2])
 
 
 @tack.func
@@ -236,6 +263,26 @@ def cell_geometry(data, level=None):
     return mesh_kept(data, "cell_geometry", lambda: _cell_geometry_of(data))
 
 
+@tack.kernel
+def _hexahedron_geometry(cells, volumes, centroids):
+    # A box along the axes (``axis_box``) of some volume: its extent's product and
+    # its middle (its corners 0 and 6), what the divergence theorem gives but for
+    # rounding, at a small part of its cost; any other hexahedron by that theorem.
+    for c in cells:
+        e = cells.entity_id(c)
+        low = cells.corner_position(c, 0)
+        high = cells.corner_position(c, 6)
+        extent = high - low
+        volume = extent[0] * extent[1] * extent[2]
+        if axis_box(cells, c) and volume != 0.0:
+            volumes[e] = volume
+            centroids[e] = (low + high) * 0.5
+        else:
+            v, centroid = _divergence_geometry(cells, c)
+            volumes[e] = v
+            centroids[e] = centroid
+
+
 def _cell_geometry_of(data):
     space = data.geometry.space
     if getattr(data.topology, "reference_cells", True) and (
@@ -250,7 +297,11 @@ def _cell_geometry_of(data):
     volumes = tack.empty((n,), data.dtype)
     centroids = _vectors(n, data.dtype)
     for group in data.launch_groups("cells", []):
-        if group.count and group.shape.DIMENSION == 3:
+        if group.count and group.shape is shapes.Hexahedron:
+            # Boxes along the axes measured as boxes, wherever they are held
+            # (AMR-Wind's box set: 3.0 s to 0.04).
+            _hexahedron_geometry(data.domain_view("cells", group), volumes, centroids)
+        elif group.count and group.shape.DIMENSION == 3:
             _cell_geometry(data.domain_view("cells", group), volumes, centroids)
         elif group.count and group.shape is shapes.Quad:
             from tack.dataset.algorithms.integrate import _QUAD_POINTS, _tables

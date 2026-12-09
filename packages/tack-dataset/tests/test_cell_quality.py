@@ -276,3 +276,38 @@ def test_a_polyhedrons_measures_are_its_fans():
     np.testing.assert_allclose(theirs["scaled_jacobian"].values.numpy(), 1.0, rtol=1e-6)
     for name in ("edge_ratio", "min_edge", "max_edge"):
         np.testing.assert_allclose(ours[name].values.numpy(), theirs[name].values.numpy())
+
+
+@pytest.mark.parametrize("make", ["image", "rectilinear"])
+def test_axis_aligned_boxes_are_measured_from_their_edges(make):
+    """A hexahedron that is a box along the axes is measured from its edges, wherever
+    it is held (an image, a rectilinear grid, or its cells extracted as unstructured
+    hexahedra), bit for bit alike: scaled Jacobian and Jacobian ratio exactly 1, the
+    condition number of its edges' diagonal matrix, ``cell_geometry``'s volume its
+    edges' product and centroid its middle; a turned box is not one, and takes the
+    general path."""
+    if make == "image":
+        data = td.uniform_grid((4, 3, 5), origin=(0.1, -0.3, 0.7), spacing=(0.3, 0.7, 1.1))
+    else:
+        data = td.rectilinear_grid([0.0, 0.25, 1.0, 1.5], [-1.0, 0.5, 0.75], [2.0, 2.5, 4.0])
+    loose = td.extract_cells(data, tack.array(np.arange(data.num_cells)))
+    quality, other = td.cell_quality(data), td.cell_quality(loose)
+    np.testing.assert_array_equal(quality["scaled_jacobian"].values.numpy(), 1.0)
+    np.testing.assert_array_equal(quality["jacobian_ratio"].values.numpy(), 1.0)
+    for name in quality:
+        np.testing.assert_array_equal(quality[name].values.numpy(), other[name].values.numpy())
+    geometry, theirs = td.cell_geometry(data), td.cell_geometry(loose)
+    np.testing.assert_array_equal(geometry.measure.values.numpy(),
+                                  theirs.measure.values.numpy())
+    np.testing.assert_array_equal(geometry.centroid.values.numpy(),
+                                  theirs.centroid.values.numpy())
+    x = data.positions()
+    h = np.diff(np.unique(x[:, 0]))[0] * np.diff(np.unique(x[:, 1]))[0] * np.diff(
+        np.unique(x[:, 2]))[0]
+    np.testing.assert_allclose(geometry.measure.values.numpy()[0], h, rtol=1e-6)
+    # Turned a little, no longer a box: the general path, close to the same.
+    c, s_ = np.cos(0.1), np.sin(0.1)
+    turned = td.transform(data, [[c, -s_, 0, 0], [s_, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+    np.testing.assert_allclose(td.cell_geometry(turned).measure.values.numpy(),
+                               geometry.measure.values.numpy(), rtol=1e-5)
+    assert (td.cell_quality(turned)["scaled_jacobian"].values.numpy() > 0.99999).all()
