@@ -24,11 +24,19 @@ def _logs(values, scale, smallest, out):
 
 
 @on_inputs_device
-def log_values(data, field, base=math.e, min_value=None):
+def log_values(data, field, base=math.e, min_value=None, level=None):
     """The logarithm of a scalar field in ``base`` (e, 2, 10, or any), values below
     ``min_value`` -- by default the smallest positive normal float, as in
     Viskores' LogValues -- taken as ``min_value``. The field must be a pure number
-    (``"dimensionless"``) or of unknown unit: a logarithm of metres is refused."""
+    (``"dimensionless"``) or of unknown unit: a logarithm of metres is refused.
+
+    Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``, or one
+    ``level``'s): every box at once, each box's own, bit for bit; a field result
+    is on the set, which ``amr.with_field`` puts on the boxes.
+    """
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [field] if isinstance(field, str) else [], level)
     field = _field(data, field)
     if width_of(field.values):
         raise TypeError("log_values takes a scalar field")

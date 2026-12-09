@@ -543,7 +543,7 @@ def _pyramid_tables(dtype):
 
 
 @on_inputs_device
-def cell_quality(data, measures=None):
+def cell_quality(data, measures=None, level=None):
     """How well shaped each cell is: a dict of cell fields, one per measure named in
     ``measures`` (all of ``MEASURES`` by default). Each is 1 on the ideal cell of its
     shape (equilateral; a cube, a regular tetrahedron, an equilateral wedge and
@@ -588,7 +588,15 @@ def cell_quality(data, measures=None):
     of every linear shape, the condition number of triangles, quads, tetrahedra
     and hexahedra, and the edge ratio of triangles, quads, tetrahedra and wedges.
     VTK's wedge condition number and hexahedron edge ratio differ (see the
-    tests)."""
+    tests).
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one
+    ``level``'s): every box at once, each box's own, bit for bit; a field result
+    is on the set, which ``amr.with_field`` puts on the boxes.
+    """
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [], level)
     names = list(MEASURES if measures is None else
                  [measures] if isinstance(measures, str) else measures)
     unknown = [m for m in names if m not in MEASURES]

@@ -144,9 +144,18 @@ kept = td.threshold(amr, "density", 0.5, 2.0)   # over the box set, one dataset
 speed = td.magnitude(amr, "velocity")           # a field on the box set's points
 ```
 
-Some filters take the hierarchy itself: `threshold`, `magnitude`,
-`cell_centers`, `contour`, `slice`, `slice_plane`, `project`, `gradients` and
-`flow_quantities` over its box set, each checked to give what it gives box by box; `statistics`, `entropy`, `probe`, `voxelize`,
+Some filters take the hierarchy itself, over its box set, each checked to give
+what it gives box by box:
+
+- **Fields an entity:** `magnitude`, `dot`, `cross`, `log_values`,
+  `implicit_values`, `point_elevation`, `values_at_centers`, `cell_centers`,
+  `cell_geometry`, `cell_quality`, `project`, `gradients`, `flow_quantities`.
+  Each gives a field on the box set, which `amr.with_field` puts on the boxes.
+- **New geometry:** `threshold`, `contour`, `slice`, `slice_plane`, `clip`,
+  `isovolume`, `extract_surface`. Each gives one dataset (one a rank over MPI),
+  with each cell's level on request (`level_field=True`).
+
+`statistics`, `entropy`, `probe`, `voxelize`,
 `ghost_cells`, `update_ghosts` and `average_down` their own way. Any other
 filter refuses a hierarchy, by its name: run it on `amr.box_set()`, on each box
 (`for level, box in amr`), or on a level (`amr.levels[k]`). On AMR-Wind's

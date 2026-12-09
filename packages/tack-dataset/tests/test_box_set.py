@@ -118,8 +118,9 @@ def test_filters_not_on_the_list_refuse_a_hierarchy_by_name():
     the box loop and the filters that do take one; one outside ``on_inputs_device``
     says so too, through the attribute it reached for."""
     amr = hierarchy(3)
-    with pytest.raises(TypeError, match=r"clip\(\) does not take an AMRDataSet.*box_set"):
-        td.clip(amr, "p", 1.0)
+    with pytest.raises(TypeError,
+                       match=r"tetrahedralize\(\) does not take an AMRDataSet.*box_set"):
+        td.tetrahedralize(amr)
     with pytest.raises(TypeError, match=r"warp\(\) does not take an AMRDataSet"):
         td.warp(amr, "v")
     with pytest.raises(AttributeError, match=r"does not take an AMRDataSet.*\.fields"):
@@ -252,6 +253,9 @@ def _cells_by_corners(data, fields=()):
     points."""
     if not data.num_cells:
         return []
+    if not hasattr(data.topology, "offsets"):        # a structured grid: its cells listed
+        data = td.extract_cells(data, tack.array(np.arange(data.num_cells, dtype=np.int64)),
+                                fields=list(fields))
     x = data.positions()
     offsets = np.asarray(data.topology.offsets.numpy(), np.int64)
     rows = np.asarray(data.topology.connectivity.numpy(), np.int64)
@@ -555,3 +559,76 @@ def test_gradients_at_the_points_of_a_hierarchy_read_across_box_faces(name):
             ours[starts[first]:starts[first] + count])
     with pytest.raises(NotImplementedError, match="2D"):
         td.gradients(hierarchy(2), name, at="points")
+
+
+
+def _per_entity(out):
+    """A filter's output as host arrays by name: a field's values, a dict's or a
+    named tuple's fields'."""
+    if isinstance(out, td.Field):
+        return {"": out.values.numpy()}
+    items = out.items() if isinstance(out, dict) else out._asdict().items()
+    return {k: v.values.numpy() for k, v in items}
+
+
+@pytest.mark.parametrize("d", [2, 3])
+@pytest.mark.parametrize("name, run", [
+    ("dot", lambda data, **k: td.dot(data, "v", "v", **k)),
+    ("cross", lambda data, **k: td.cross(data, "v", "v", **k)),
+    ("log_values", lambda data, **k: td.log_values(data, "c", **k)),
+    ("implicit_values", lambda data, **k: td.implicit_values(
+        data, td.implicit.Sphere((1.0, 1.0, 0.5), 1.5), **k)),
+    ("point_elevation", lambda data, **k: td.point_elevation(
+        data, (0, 0, 0), (2, 3, 1), **k)),
+    ("values_at_centers", lambda data, **k: td.values_at_centers(data, "p", **k)),
+    ("cell_geometry", lambda data, **k: td.cell_geometry(data, **k)),
+    ("cell_quality", lambda data, **k: td.cell_quality(data, **k)),
+])
+def test_field_filters_of_a_hierarchy_are_the_boxes(d, name, run):
+    """Filters giving a value an entity, of a hierarchy over its box set, are the
+    boxes' own end to end, bit for bit, by level too; each is on ``FILTERS``."""
+    from tack.dataset.box_set import FILTERS
+
+    assert name in FILTERS
+    amr = hierarchy(d)
+    whole = _per_entity(run(amr))
+    parts = [_per_entity(run(b)) for b in _boxes(amr)]
+    assert whole.keys() == parts[0].keys()
+    for key in whole:
+        np.testing.assert_array_equal(whole[key], np.concatenate([p[key] for p in parts]))
+    for level in range(amr.num_levels):
+        mine = _per_entity(run(amr, level=level))
+        for key in mine:
+            np.testing.assert_array_equal(
+                mine[key], np.concatenate([_per_entity(run(b))[key]
+                                           for lv, b in amr if lv == level]))
+
+
+
+@pytest.mark.parametrize("d", [2, 3])
+@pytest.mark.parametrize("name, run", [
+    ("clip", lambda data, **k: td.clip(data, "p", 1.2, **k)),
+    ("clip", lambda data, **k: td.clip(data, td.implicit.Plane((1.6, 1.1, 0.7),
+                                                               (0.3, 1.0, 0.2)), **k)),
+    ("isovolume", lambda data, **k: td.isovolume(data, "p", 0.9, 1.7, **k)),
+    ("extract_surface", lambda data, **k: td.extract_surface(data, **k)),
+])
+def test_cuts_of_a_hierarchy_make_the_boxes_cells(d, name, run):
+    """``clip``, ``isovolume`` and ``extract_surface`` of a hierarchy, over its box set,
+    make the cells box by box makes, refined cells left out, carrying the cell
+    field as box by box does (up to the order of cells and points), by level too,
+    each cell's level on request; each is on ``FILTERS``."""
+    from tack.dataset.box_set import FILTERS
+
+    assert name in FILTERS
+    amr = hierarchy(d)
+    whole = run(amr, fields=["c"])
+    parts = [run(b, fields=["c"]) for b in _boxes(amr)]
+    assert whole.num_cells == sum(p.num_cells for p in parts) > 0
+    assert _cells_by_corners(whole, ["c"]) == _appended_cells(parts, ["c"])
+    for level in range(amr.num_levels):
+        mine = run(amr, fields=["c"], level=level, level_field=True)
+        theirs = [run(b, fields=["c"]) for lv, b in amr if lv == level]
+        assert _cells_by_corners(mine, ["c"]) == _appended_cells(theirs, ["c"])
+        if mine.num_cells:
+            assert set(mine.fields["level"].values.numpy().tolist()) == {level}

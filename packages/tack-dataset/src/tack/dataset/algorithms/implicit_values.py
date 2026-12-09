@@ -19,12 +19,20 @@ def _implicit_values(positions, function, out):
 
 
 @on_inputs_device
-def implicit_values(data, function):
+def implicit_values(data, function, level=None):
     """``function``, an implicit function (``tack.dataset.implicit``: ``Plane``,
     ``Sphere``, ``Box``, ...), at the geometry's values: a field in the
     geometry's space and type, negative inside the function's region. On an
     ``H1`` geometry that is one value per point. The function is in world
-    positions, taken relative to the dataset's origin in double precision."""
+    positions, taken relative to the dataset's origin in double precision.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one
+    ``level``'s): every box at once, each box's own, bit for bit; a field result
+    is on the set, which ``amr.with_field`` puts on the boxes.
+    """
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [], level)
     positions = data.geometry.values             # an image's computed as they are read
     n = size_of(data.geometry.values)
     dtype = arrays.dtype_of(data.geometry.values)
