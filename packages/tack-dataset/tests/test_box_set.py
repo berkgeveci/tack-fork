@@ -322,7 +322,7 @@ def test_stacked_fields_are_views_but_the_cut_one():
                 copy.fields[name].values.numpy())
 
 
-def _ghost_layer_points(amr, name):
+def _ghost_layer_points(amr, name, of=None):
     """Each box's points' values from ``ghost_cells(amr, 1)``'s grown boxes, each
     projected to its points (a point's cells there: its own box's and the siblings'
     copied around it), and whether each point's cells around it all lie in boxes of
@@ -337,7 +337,8 @@ def _ghost_layer_points(amr, name):
             lo, hi = boxes[k]
             elo = grown._extents[level][k][0]
             shift = lo - elo
-            values = td.project(gbox, name, td.H1(gbox)).values.numpy()
+            values = (td.project(gbox, name, td.H1(gbox)) if of is None
+                      else of(gbox)).values.numpy()
             gdims = list(gbox.topology.point_dims) + [1] * (3 - d)
             dims = list(box.topology.point_dims) + [1] * (3 - d)
             ii, jj, kk = np.meshgrid(*(np.arange(n) for n in dims), indexing="ij")
@@ -444,8 +445,6 @@ def test_gradients_and_flow_quantities_of_a_hierarchy_are_the_boxes(d):
         np.concatenate([td.gradients(b, "cp").values.numpy() for _, b in projected]))
     with pytest.raises(ValueError, match="project it to the points first"):
         td.gradients(amr, "c")
-    with pytest.raises(NotImplementedError, match="at its cells"):
-        td.gradients(amr, "p", at="points")
     for level in range(amr.num_levels):
         np.testing.assert_array_equal(
             td.gradients(amr, "p", level=level).values.numpy(),
@@ -517,3 +516,42 @@ def test_the_box_table_finds_the_lowest_box_holding_an_index(d, closed):
                         & (q[:, None, :d] < upper[None]), axis=2)
         expected = np.where(inside.any(axis=1), inside.argmax(axis=1) + table.starts[level], -1)
         np.testing.assert_array_equal(out.numpy(), expected)
+
+
+
+@pytest.mark.parametrize("name", ["p", "v"])
+def test_gradients_at_the_points_of_a_hierarchy_read_across_box_faces(name):
+    """``gradients`` at the points of a 3D hierarchy's point field find a point's cells
+    in its level, across box faces: inside a box each box's own, bit for bit; where
+    every cell around a point is in its level, the gradient at the point of a ghost
+    layer's grown box, bit for bit; one value at a point boxes share; ``level=`` that
+    level's points. A 2D hierarchy is refused."""
+    amr = hierarchy(3)
+    boxes = _boxes(amr)
+    ours = td.gradients(amr, name, at="points").values.numpy()
+    starts = np.cumsum([0] + [b.num_points for b in boxes])
+    ghosts = _ghost_layer_points(amr, name, lambda b: td.gradients(b, name, at="points"))
+    seen, complete_points = {}, 0
+    for k, (box, (theirs, complete)) in enumerate(zip(boxes, ghosts)):
+        mine = ours[starts[k]:starts[k + 1]]
+        alone = td.gradients(box, name, at="points").values.numpy()
+        dims = list(box.topology.point_dims)
+        ii, jj, kk = np.meshgrid(*(np.arange(n) for n in dims), indexing="ij")
+        ii, jj, kk = (a.transpose(2, 1, 0).reshape(-1) for a in (ii, jj, kk))
+        inside = ((ii > 0) & (ii < dims[0] - 1) & (jj > 0) & (jj < dims[1] - 1)
+                  & (kk > 0) & (kk < dims[2] - 1))
+        np.testing.assert_array_equal(mine[inside], alone[inside])
+        np.testing.assert_array_equal(mine[complete], theirs[complete])
+        complete_points += int((complete & ~inside).sum())
+        level = next(lv for lv, b in amr if b is box)
+        for x, v in zip(map(tuple, box.positions().tolist()), mine.tolist()):
+            assert seen.setdefault((level, x), v) == v, (level, x)        # one value
+    assert complete_points > 0
+    for level in range(amr.num_levels):
+        first = next(k for k, (lv, _) in enumerate(amr) if lv == level)
+        count = sum(b.num_points for lv, b in amr if lv == level)
+        np.testing.assert_array_equal(
+            td.gradients(amr, name, at="points", level=level).values.numpy(),
+            ours[starts[first]:starts[first] + count])
+    with pytest.raises(NotImplementedError, match="2D"):
+        td.gradients(hierarchy(2), name, at="points")

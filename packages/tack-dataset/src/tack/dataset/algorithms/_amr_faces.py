@@ -59,9 +59,12 @@ class _FaceHalo:
     ``win_hi``, in its level's cells) and where its cells start in the halo
     (``halo_start``, -1 for a box with none); and for each other rank, the rows of
     this rank's cells it sends, as ``(starts, counts)`` among this rank's box set's
-    cells, x fastest."""
+    cells, x fastest. The same for the points of those cells (``point_sends``,
+    ``point_start``: a window's points one more along each axis), for what reads a
+    sibling's point values (gradients at points)."""
 
-    def __init__(self, amr, every, cells, level_start, owner, local, cell_start, device):
+    def __init__(self, amr, every, cells, level_start, owner, local, cell_start, device,
+                 point_start):
         from tack.dataset._box_pairs import pairs
 
         world = amr.world
@@ -71,6 +74,7 @@ class _FaceHalo:
         self.win_lo = every[:, 0].copy()
         self.win_hi = every[:, 0].copy()             # empty windows: nothing held
         self.halo_start = np.full(n, -1, np.int64)
+        self.point_start = np.full(n, -1, np.int64)
         local_index = np.full(n, -1, np.int64)
         local_index[local] = np.arange(len(local))
         receive = []                                 # (source, box, lo, hi)
@@ -109,18 +113,23 @@ class _FaceHalo:
             else:
                 held[box] = (source, plo, phi)
         start = 0
+        points = 0
         self.receives = []
         for box in sorted(held, key=lambda g: (held[g][0], g)):
             source, plo, phi = held[box]
             self.win_lo[box], self.win_hi[box] = plo, phi
             self.halo_start[box] = start
+            self.point_start[box] = points
             start += int(np.prod(np.maximum(phi - plo, 1)))
+            points += int(np.prod(np.maximum(phi - plo + live, 1)))
             self.receives.append((source, box))
         self.halo_cells = start
+        point_sends = {}
         for (rank, box), parts in sorted(sends.items()):
             plo = np.min([p[0] for p in parts], axis=0)
             phi = np.max([p[1] for p in parts], axis=0)
             rows = self.sends.setdefault(rank, ([], []))
+            prows = point_sends.setdefault(rank, ([], []))
             k = int(local_index[box])
             nx = int(cells[k][0])
             ny = int(cells[k][1])
@@ -131,8 +140,16 @@ class _FaceHalo:
                     rows[0].append(int(cell_start[k]) + (int(plo[0]) - int(blo[0])) + nx * (
                         (y - int(blo[1])) + ny * (z - int(blo[2]))))
                     rows[1].append(int(phi[0] - plo[0]))
+            px, py = nx + 1, ny + (1 if d > 1 else 0)
+            for z in range(int(plo[2]), int(phi[2]) + 1 if d == 3 else int(plo[2]) + 1):
+                for y in range(int(plo[1]), int(phi[1]) + 1):
+                    prows[0].append(int(point_start[k]) + (int(plo[0]) - int(blo[0])) + px * (
+                        (y - int(blo[1])) + py * (z - int(blo[2]))))
+                    prows[1].append(int(phi[0] - plo[0]) + 1)
         self.sends = {r: (np.asarray(s, np.int64), np.asarray(c, np.int64))
                       for r, (s, c) in self.sends.items()}
+        self.point_sends = {r: (np.asarray(s, np.int64), np.asarray(c, np.int64))
+                            for r, (s, c) in point_sends.items()}
 
 
 @tack.kernel
@@ -148,9 +165,13 @@ class _LevelCells:
     """Every rank's boxes (the hierarchy's ``BoxTable``, whose ``find`` gives the box
     of a level holding a cell index) and where a box's values are: in this rank's
     box set (``local``, the box's place there, or -1, and ``cell_start``) or in the
-    halo (the box's window ``win_lo``/``win_hi``, from ``halo_start``)."""
+    halo (the box's window ``win_lo``/``win_hi``, from ``halo_start``); and its
+    points: ``point_start`` in the box set, else from ``point_halo_start`` in the
+    points' halo (the window one more along each axis), at ``origin + index *
+    spacing`` as its own positions are (``origin``/``spacing`` every box's)."""
 
-    def __init__(self, table, local_of, cell_start, halo, device):
+    def __init__(self, table, local_of, cell_start, halo, device, point_start, origin,
+                 spacing, dtype):
         def i64(a):
             return tack.array(np.ascontiguousarray(np.asarray(a, np.int64).reshape(-1)),
                               tack.i64)
@@ -163,6 +184,56 @@ class _LevelCells:
             self.win_lo = i64(halo.win_lo)
             self.win_hi = i64(halo.win_hi)
             self.halo_start = i64(halo.halo_start)
+            self.point_start = i64(point_start)
+            self.point_halo_start = i64(halo.point_start)
+            self.origin = tack.array(np.ascontiguousarray(origin.reshape(-1)), dtype)
+            self.spacing = tack.array(np.ascontiguousarray(spacing.reshape(-1)), dtype)
+
+    @tack.func
+    def position(self, j, q0, q1, q2):
+        """Box ``j``'s point at level index ``q``, as the box's positions give it."""
+        return [self.origin[3 * j] + (q0 - self.table.lo[3 * j]) * self.spacing[3 * j],
+                self.origin[3 * j + 1] + (q1 - self.table.lo[3 * j + 1]) * self.spacing[3 * j + 1],
+                self.origin[3 * j + 2] + (q2 - self.table.lo[3 * j + 2]) * self.spacing[3 * j + 2]]
+
+    @tack.func
+    def point_value(self, values, halo, j, q0, q1, q2):
+        """Box ``j``'s value at its point of level index ``q``: in the box set's
+        ``values``, or in the points' ``halo`` (a box of another rank)."""
+        lo0 = self.table.lo[3 * j]
+        lo1 = self.table.lo[3 * j + 1]
+        lo2 = self.table.lo[3 * j + 2]
+        at = q0 - q0
+        v = values[0]
+        if self.local[j] >= 0:
+            px = self.table.hi[3 * j] - lo0 + 1
+            py = self.table.hi[3 * j + 1] - lo1 + 1
+            at = self.point_start[j] + (q0 - lo0) + px * ((q1 - lo1) + py * (q2 - lo2))
+            v = values[at]
+        else:
+            w0 = self.win_lo[3 * j]
+            w1 = self.win_lo[3 * j + 1]
+            w2 = self.win_lo[3 * j + 2]
+            px = self.win_hi[3 * j] - w0 + 1
+            py = self.win_hi[3 * j + 1] - w1 + 1
+            at = self.point_halo_start[j] + (q0 - w0) + px * ((q1 - w1) + py * (q2 - w2))
+            v = halo[at]
+        return v
+
+    @tack.func
+    def holds_cell(self, j, q0, q1, q2):
+        """Whether box ``j``'s values of cell ``q`` and its points are here: on this
+        rank, or in the halo's window."""
+        held = 1
+        if self.local[j] < 0:
+            if self.halo_start[j] < 0:
+                held = 0
+            elif (q0 < self.win_lo[3 * j] or q0 >= self.win_hi[3 * j]
+                  or q1 < self.win_lo[3 * j + 1] or q1 >= self.win_hi[3 * j + 1]
+                  or q2 < self.win_lo[3 * j + 2]
+                  or q2 >= max(self.win_hi[3 * j + 2], self.win_lo[3 * j + 2] + 1)):
+                held = 0
+        return held
 
     @tack.func
     def find(self, level, q0, q1, q2):
@@ -298,11 +369,28 @@ class _FaceTables:
         local_of[local] = np.arange(len(local))
         cell_start = np.full(len(owner), -1, np.int64)
         cell_start[local] = starts
-        self.halo = _FaceHalo(amr, every, cells, level_start, owner, local, starts, device)
+        pstarts = topology.point_start.numpy().astype(np.int64) if len(local) \
+            else np.zeros(0, np.int64)
+        point_start = np.full(len(owner), -1, np.int64)
+        point_start[local] = pstarts
+        self.halo = _FaceHalo(amr, every, cells, level_start, owner, local, starts, device,
+                              pstarts)
+        # Every box's origin and spacing, as its positions in the box set have them.
+        positions = data.geometry.values
+        dtype = data.dtype
+        if len(local) and hasattr(positions, "origin"):
+            mine = (local, positions.origin.numpy().reshape(-1, 3),
+                    positions.spacing.numpy().reshape(-1, 3))
+        else:
+            mine = (local, np.zeros((0, 3)), np.zeros((0, 3)))
+        origin = np.zeros((len(owner), 3), dtype.numpy_dtype)
+        spacing = np.zeros((len(owner), 3), dtype.numpy_dtype)
+        for ids, o, h in amr.world._allgather(mine):
+            origin[ids], spacing[ids] = o, h
         from tack.dataset._box_table import box_table
 
         self.cells = _LevelCells(box_table(amr, device), local_of, cell_start, self.halo,
-                                 device)
+                                 device, point_start, origin, spacing, dtype)
         with device:
             self.global_of = tack.array(local.astype(np.int64), tack.i64) if len(local) \
                 else tack.zeros((1,), tack.i64)
@@ -347,31 +435,10 @@ def face_means(amr, data, values, level=None):
     exchange)."""
     from tack.dataset.algorithms.project import _cell_means_at_points, _GridPoints
 
-    tables = amr.__dict__.get("_face_tables")
-    if tables is None:
-        tables = amr._face_tables = _FaceTables(amr, data)
-    halo = tables.halo
-    world = amr.world
-    me = world.rank
-    device = data.device
+    tables = face_tables(amr, data)
     values = arrays.materialize(values)
-    width = arrays.width_of(values)
-    element = tack.vec(width, arrays.dtype_of(values)) if width else arrays.dtype_of(values)
-    outgoing = {me: {}}
-    with device:
-        for rank, (starts, counts) in halo.sends.items():
-            offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
-            part = tack.empty((int(offsets[-1]),), element)
-            if len(starts):
-                _gather_rows(values, tack.array(starts, tack.i64), tack.array(offsets, tack.i64),
-                             part)
-            outgoing[me][rank] = {"values": part}
-    received = tc.Blocks([device], world).exchange(outgoing)[me] if world.size > 1 else {}
-    with device:
-        sources = sorted({source for source, _ in halo.receives})
-        parts = [received[s]["values"] for s in sources]
-        halo_values = (arrays._joined(parts) if len(parts) > 1 else parts[0]) if parts \
-            else tack.zeros((1,), element)
+    halo_values, element = halo_of(amr, tables, data, values, "cells")
+    with data.device:
         grids, count = level_grids(data, level)
         out = tack.empty((count,), element)
         if count:
@@ -386,3 +453,41 @@ def face_means(amr, data, values, level=None):
                     _means_across_faces(faces, tables.cells, tables.global_of, values,
                                         halo_values, out)
     return out
+
+
+def face_tables(amr, data):
+    """The hierarchy's ``_FaceTables`` for its box set ``data``, made once (collective)
+    and kept on it."""
+    tables = amr.__dict__.get("_face_tables")
+    if tables is None:
+        tables = amr._face_tables = _FaceTables(amr, data)
+    return tables
+
+
+def halo_of(amr, tables, data, values, kind):
+    """The halo of ``values`` (the box set's, on its ``"cells"`` or ``"points"``) this
+    rank reads of other ranks' boxes, in one exchange (collective), and the values'
+    element type."""
+    halo = tables.halo
+    world = amr.world
+    me = world.rank
+    device = data.device
+    width = arrays.width_of(values)
+    element = tack.vec(width, arrays.dtype_of(values)) if width else arrays.dtype_of(values)
+    sends = halo.sends if kind == "cells" else halo.point_sends
+    outgoing = {me: {}}
+    with device:
+        for rank, (starts, counts) in sends.items():
+            offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+            part = tack.empty((int(offsets[-1]),), element)
+            if len(starts):
+                _gather_rows(values, tack.array(starts, tack.i64), tack.array(offsets, tack.i64),
+                             part)
+            outgoing[me][rank] = {"values": part}
+    received = tc.Blocks([device], world).exchange(outgoing)[me] if world.size > 1 else {}
+    with device:
+        sources = sorted({source for source, _ in halo.receives})
+        parts = [received[s]["values"] for s in sources]
+        joined = (arrays._joined(parts) if len(parts) > 1 else parts[0]) if parts \
+            else tack.zeros((1,), element)
+    return joined, element
