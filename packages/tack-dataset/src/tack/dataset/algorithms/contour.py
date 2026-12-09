@@ -469,9 +469,26 @@ def _cells_of_dimension(data, field, dimension):
     return subset, subset.fields.pop(name)
 
 
+def _of_hierarchy(algorithm, data, first, args, fields, level, level_field):
+    """``algorithm`` of an AMR hierarchy ``data``: of its box set (``level``'s boxes;
+    with ``level_field`` each output cell's level), reading or carrying ``first`` (a
+    field's name, or None) and ``fields``; over MPI ranks one dataset a rank."""
+    from tack.dataset.box_set import needed
+    from tack.dataset.partitioned import PartitionedDataSet
+
+    names = needed(data, first, fields)
+    if level_field:
+        if names is not None and "level" not in names:
+            names = [*names, "level"]
+        if fields is not None and "level" not in fields:
+            fields = [*fields, "level"]
+    out = algorithm(data.box_set(names, level, level_field), *args, fields=fields)
+    return PartitionedDataSet([out], data.world) if data.world.size > 1 else out
+
+
 @on_inputs_device
 def contour(data, field, value, merge_points=True, fields=None, dimension=None,
-            subdivision=None, tolerance=None, exact=True):
+            subdivision=None, tolerance=None, exact=True, level=None, level_field=False):
     """Where ``field`` crosses ``value``: a surface of a 3D mesh, as triangles
     (as polygons on polyhedra); lines of a 2D mesh.
 
@@ -554,7 +571,36 @@ def contour(data, field, value, merge_points=True, fields=None, dimension=None,
     onto the surface's points, interpolated along the same edges; cell
     fields (``Constant``, values on cells) onto its triangles, from the cell
     each came from.
+
+    Of an ``AMRDataSet`` (``field`` by name, on points), over its box set
+    (``amr.box_set()``): each group of same-shaped boxes stacked into one structured
+    grid, so flying edges runs on it, the layers between boxes hidden; one dataset
+    (over MPI ranks, a ``PartitionedDataSet`` of one a rank), each box's surface as
+    box by box gives it, no point merged between boxes. Between levels it does not
+    meet (a point field's contour cracks there). ``level`` takes one level's boxes;
+    ``level_field`` gives each triangle its level, a cell field ``level``.
     """
+    from tack.dataset.amr import AMRDataSet
+    from tack.dataset.box_set import BoxSetTopology
+
+    if isinstance(data, AMRDataSet):
+        if not isinstance(field, str):
+            raise TypeError("contour of an AMRDataSet takes the field by name")
+        return _of_hierarchy(
+            lambda d, fields: contour(d, field, value, merge_points, fields, dimension,
+                                      subdivision, tolerance, exact),
+            data, field, (), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
+    if (isinstance(data.topology, BoxSetTopology) and isinstance(field, str)
+            and subdivision is None and tolerance is None):
+        # A box set: each group of same-shaped boxes stacked into one structured grid,
+        # so flying edges runs on it; the groups' results appended (box_set.by_groups).
+        from tack.dataset.box_set import by_groups, needed
+
+        return by_groups(contour, data, field, value, merge_points=merge_points,
+                         fields=fields, dimension=dimension, exact=exact,
+                         stack=needed(data, field, fields))
     value = _in_unit_of(_field(data, field), value, "contour's value")
     from tack.dataset.ghosts import visible
 

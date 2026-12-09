@@ -144,9 +144,9 @@ kept = td.threshold(amr, "density", 0.5, 2.0)   # over the box set, one dataset
 speed = td.magnitude(amr, "velocity")           # a field on the box set's points
 ```
 
-Some filters take the hierarchy itself: `threshold`, `magnitude` and
-`cell_centers` over its box set, each checked to give what it gives box by
-box, joined in the boxes' order; `statistics`, `entropy`, `probe`, `voxelize`,
+Some filters take the hierarchy itself: `threshold`, `magnitude`,
+`cell_centers`, `contour`, `slice` and `slice_plane` over its box set, each
+checked to give what it gives box by box; `statistics`, `entropy`, `probe`, `voxelize`,
 `ghost_cells`, `update_ghosts` and `average_down` their own way. Any other
 filter refuses a hierarchy, by its name: run it on `amr.box_set()`, on each box
 (`for level, box in amr`), or on a level (`amr.levels[k]`). On AMR-Wind's
@@ -160,6 +160,15 @@ share a view of the field's one array, nothing copied:
 ```python
 amr = amr.with_field("speed", td.magnitude(amr, "velocity"))
 ```
+
+`contour` and `slice` stack each group of same-shaped boxes into one
+structured grid, the layers of cells between boxes hidden, so flying edges runs
+on it as on one image; a slice leaves out the boxes its plane cannot cut. Each
+box's surface is what box by box gives, its points its own (no point is merged
+between boxes, and a point field's contour still cracks between levels). On
+AMR-Wind, a contour of the vorticity (projected to points) takes 1.0 s over the
+box set against 21 s box by box, with the same 21.8M triangles, and a slice
+through the middle 0.14 s against 15.5 s.
 
 A filter that makes new geometry gives one dataset, with no box structure.
 `level_field=True` gives each of its cells the level it came from, as a cell

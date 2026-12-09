@@ -60,3 +60,27 @@ print(f"  with_field on {len(boxes):,} boxes: {1e3 * (time.perf_counter() - t):.
 kept, w = timed(lambda: td.threshold(amr, "mag_vorticity", 0.5, 1e9, level_field=True))
 print(f"  threshold with level_field: {w[0]:.0f} / {w[1]:.0f} ms (first / warm), levels "
       f"{sorted(set(kept.fields['level'].values.numpy().tolist()))}", flush=True)
+
+# Contour and slice (step 4). The contour needs a point field: the vorticity projected
+# to points box by box (step 3 does it over the box set), put on the hierarchy.
+t = time.perf_counter()
+projected = [td.project(b, "mag_vorticity", td.H1(b)) for b in boxes]
+data = amr.box_set([])
+joined = tack.concat([f.values for f in projected])
+amr = amr.with_field("vorticity", td.Field(td.H1(data), joined))
+boxes = [box for _, box in amr]
+print(f"  projection box by box, untimed below: {time.perf_counter() - t:.1f} s", flush=True)
+bounds = data.geometry.values
+lo = np.min([b.positions()[0] for b in boxes], axis=0)
+hi = np.max([b.positions()[-1] for b in boxes], axis=0)
+middle = tuple((lo + hi) / 2)
+for name, f in (
+        ("contour", lambda d: td.contour(d, "vorticity", 0.5, fields=[])),
+        ("slice", lambda d: td.slice_plane(d, middle, (0.0, 0.0, 1.0),
+                                           fields=["mag_vorticity"]))):
+    whole, w = timed(lambda: f(amr))
+    parts, b = timed(lambda: [f(box) for box in boxes])
+    count = sum(p.num_cells for p in parts)
+    print(f"  {name}: box set {w[0]:.0f} / {w[1]:.0f} ms, box by box {b[0]:.0f} / {b[1]:.0f} ms "
+          f"(first / warm); {whole.num_cells:,} triangles against {count:,}"
+          f"{'' if whole.num_cells == count else ' DIFFERENT'}", flush=True)
