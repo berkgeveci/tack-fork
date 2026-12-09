@@ -145,69 +145,29 @@ def _gather_rows(src, starts, offsets, out):
 
 @tack.device_class
 class _LevelCells:
-    """Every rank's boxes level by level, for finding a cell index's box (``find``:
-    the box of a level holding it, by the level's bins) and reading its value: in this
-    rank's box set (``local``, the box's place there, or -1) or in the halo (the box's
-    window ``win_lo``/``win_hi``, from ``halo_start``)."""
+    """Every rank's boxes (the hierarchy's ``BoxTable``, whose ``find`` gives the box
+    of a level holding a cell index) and where a box's values are: in this rank's
+    box set (``local``, the box's place there, or -1, and ``cell_start``) or in the
+    halo (the box's window ``win_lo``/``win_hi``, from ``halo_start``)."""
 
-    def __init__(self, amr, every, level_of, level_start, local_of, cell_start, halo, device):
-        from tack.dataset.amr import _box_bins
+    def __init__(self, table, local_of, cell_start, halo, device):
+        def i64(a):
+            return tack.array(np.ascontiguousarray(np.asarray(a, np.int64).reshape(-1)),
+                              tack.i64)
 
-        d = amr.dimension
-        origin, size, dims, start, offsets, ids = [], [], [], [], [], []
-        for level in range(amr.num_levels):
-            boxes = amr._boxes[level]
-            lo, hi = amr.level_domain(level)
-            if len(boxes):
-                s, dm, off, idx = _box_bins(boxes, lo, hi, d)
-            else:
-                s, dm, off, idx = np.ones(3, np.int64), np.ones(3, np.int64), np.zeros(2, np.int64), np.zeros(0, np.int64)
-            origin.append(np.asarray(lo, np.int64))
-            size.append(s)
-            dims.append(dm)
-            start.append(sum(len(o) for o in offsets))
-            offsets.append(np.asarray(off, np.int64) + sum(len(i) for i in ids))
-            ids.append(np.asarray(idx, np.int64) + int(level_start[level]))
-
-        def i64(parts):
-            return tack.array(np.ascontiguousarray(np.concatenate(
-                [np.ravel(np.asarray(p, np.int64)) for p in parts])), tack.i64)
-
+        self.table = table
+        self.big = int(table.count) + 1
         with device:
-            self.box_lo = i64([every[:, 0]])
-            self.box_hi = i64([every[:, 1]])
-            self.origin, self.size, self.dims = i64(origin), i64(size), i64(dims)
-            self.start, self.offsets, self.ids = i64([start]), i64(offsets), i64(ids)
-            self.local = i64([local_of])
-            self.cell_start = i64([cell_start])
-            self.win_lo = i64([halo.win_lo])
-            self.win_hi = i64([halo.win_hi])
-            self.halo_start = i64([halo.halo_start])
-            self.level_of = i64([level_of])
-
-    @tack.func
-    def holds(self, j, q0, q1, q2):
-        return (q0 >= self.box_lo[3 * j] and q0 < self.box_hi[3 * j]
-                and q1 >= self.box_lo[3 * j + 1] and q1 < self.box_hi[3 * j + 1]
-                and q2 >= self.box_lo[3 * j + 2] and q2 < self.box_hi[3 * j + 2])
+            self.local = i64(local_of)
+            self.cell_start = i64(cell_start)
+            self.win_lo = i64(halo.win_lo)
+            self.win_hi = i64(halo.win_hi)
+            self.halo_start = i64(halo.halo_start)
 
     @tack.func
     def find(self, level, q0, q1, q2):
         """The global id of the box of ``level`` holding cell ``q``, or -1."""
-        found = tack.i64(-1)
-        r = 3 * level
-        b0 = (q0 - self.origin[r]) // self.size[r]
-        b1 = (q1 - self.origin[r + 1]) // self.size[r + 1]
-        b2 = (q2 - self.origin[r + 2]) // self.size[r + 2]
-        if (b0 >= 0 and b1 >= 0 and b2 >= 0 and b0 < self.dims[r] and b1 < self.dims[r + 1]
-                and b2 < self.dims[r + 2]):
-            b = self.start[level] + b0 + self.dims[r] * (b1 + self.dims[r + 1] * b2)
-            m = self.offsets[b]
-            while m < self.offsets[b + 1] and found < 0:
-                if self.holds(self.ids[m], q0, q1, q2):
-                    found = self.ids[m]
-                m += 1
-        return found
+        return self.table.find(level, q0, q1, q2, 0, -1, self.big)
 
 
 @tack.device_class
@@ -266,7 +226,7 @@ def _means_across_faces(faces, cells, global_of, values, halo, out):
         q, pi, pj, k = faces.point(s)
         b = faces.grid.grids[q]
         g = global_of[b]
-        level = cells.level_of[g]
+        level = cells.table.level[g]
         total = values[faces.grid.cell_start[b]] * 0
         n = 0
         last = tack.i64(-1)
@@ -281,22 +241,22 @@ def _means_across_faces(faces, cells, global_of, values, halo, out):
                             and ck < faces.grid.cz:
                         at = faces.grid.cell_start[b] + ci + faces.grid.cx * (cj + faces.grid.cy * ck)
                     elif faces.grid.nz > 1 or ck == 0:
-                        q0 = cells.box_lo[3 * g] + ci
-                        q1 = cells.box_lo[3 * g + 1] + cj
-                        q2 = cells.box_lo[3 * g + 2] + ck
+                        q0 = cells.table.lo[3 * g] + ci
+                        q1 = cells.table.lo[3 * g + 1] + cj
+                        q2 = cells.table.lo[3 * g + 2] + ck
                         j = tack.i64(-1)
-                        if last >= 0 and cells.holds(last, q0, q1, q2):
+                        if last >= 0 and cells.table.holds(last, q0, q1, q2, 0) == 1:
                             j = last
                         else:
                             j = cells.find(level, q0, q1, q2)
                         if j >= 0:
                             last = j
-                            nx = cells.box_hi[3 * j] - cells.box_lo[3 * j]
-                            ny = cells.box_hi[3 * j + 1] - cells.box_lo[3 * j + 1]
+                            nx = cells.table.hi[3 * j] - cells.table.lo[3 * j]
+                            ny = cells.table.hi[3 * j + 1] - cells.table.lo[3 * j + 1]
                             if cells.local[j] >= 0:
-                                at = cells.cell_start[j] + (q0 - cells.box_lo[3 * j]) + nx * (
-                                    (q1 - cells.box_lo[3 * j + 1])
-                                    + ny * (q2 - cells.box_lo[3 * j + 2]))
+                                at = cells.cell_start[j] + (q0 - cells.table.lo[3 * j]) + nx * (
+                                    (q1 - cells.table.lo[3 * j + 1])
+                                    + ny * (q2 - cells.table.lo[3 * j + 2]))
                             elif cells.halo_start[j] >= 0:
                                 w0 = cells.win_lo[3 * j]
                                 w1 = cells.win_lo[3 * j + 1]
@@ -331,8 +291,6 @@ class _FaceTables:
         topology = data.topology
         device = data.device
         every = np.concatenate([amr._boxes[level] for level in range(amr.num_levels)])
-        level_of = np.concatenate([np.full(len(amr._boxes[level]), level)
-                                   for level in range(amr.num_levels)]).astype(np.int64)
         level_start, owner, local = _global_layout(amr)
         cells = topology.box_cells
         starts = topology.cell_start.numpy().astype(np.int64) if len(local) else np.zeros(0, np.int64)
@@ -341,8 +299,10 @@ class _FaceTables:
         cell_start = np.full(len(owner), -1, np.int64)
         cell_start[local] = starts
         self.halo = _FaceHalo(amr, every, cells, level_start, owner, local, starts, device)
-        self.cells = _LevelCells(amr, every, level_of, level_start, local_of, cell_start,
-                                 self.halo, device)
+        from tack.dataset._box_table import box_table
+
+        self.cells = _LevelCells(box_table(amr, device), local_of, cell_start, self.halo,
+                                 device)
         with device:
             self.global_of = tack.array(local.astype(np.int64), tack.i64) if len(local) \
                 else tack.zeros((1,), tack.i64)
