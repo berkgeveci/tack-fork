@@ -39,8 +39,8 @@ __all__ = ["FILTERS", "BoxSetTopology", "box_set"]
 #: hierarchy-aware ones, its own way; each on the list with a test that it gives what
 #: it gives box by box (D5). Any other filter refuses a hierarchy by name.
 FILTERS = ("average_down", "cell_centers", "contour", "entropy", "ghost_cells", "magnitude",
-           "probe", "slice", "slice_plane", "statistics", "threshold", "update_ghosts",
-           "voxelize")
+           "probe", "project", "slice", "slice_plane", "statistics", "threshold",
+           "update_ghosts", "voxelize")
 
 
 class _BoxSetQuads:
@@ -164,6 +164,10 @@ class _BoxSetPoints(_Implicit):
     (i, j, k) * spacing``, as the box's own ``UniformCoordinates`` gives it. A cell's
     corners need no search: ``get_box_ijk`` reads (i, j, k) of a box it is told."""
 
+    #: Every cell an axis-aligned box, as an image's: what a filter's shortcut for
+    #: images may take (project's corner means, for one).
+    AXIS_ALIGNED = True
+
     def __init__(self, starts, origin, spacing, dims, first, shift, dtype):
         self.starts = starts
         self.shift = shift
@@ -273,6 +277,16 @@ class BoxSetTopology(_Topology):
     def dimension(self):
         """The boxes' dimension, 2 or 3, which a rank without boxes keeps too."""
         return self._dimension
+
+    def point_grids(self):
+        """Its points as grids in which the cells around a point are its neighbours by
+        index, for ``project`` and ``gradients`` at points (as ``StructuredTopology``'s):
+        one a box shape, ``(cx, cy, cz, nx, ny, nz, boxes, cell_start, point_start)``,
+        a box's points all its own (a 2D box one point layer, its cells one)."""
+        three = self._dimension == 3
+        return [(g.args[0], g.args[1], g.args[2], g.args[0] + 1, g.args[1] + 1,
+                 g.args[2] + 1 if three else 1, g.args[3], self.cell_start, self.point_start)
+                for g in self._groups]
 
     def groups(self):
         return self._groups

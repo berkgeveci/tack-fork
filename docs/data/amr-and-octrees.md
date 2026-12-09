@@ -145,8 +145,8 @@ speed = td.magnitude(amr, "velocity")           # a field on the box set's point
 ```
 
 Some filters take the hierarchy itself: `threshold`, `magnitude`,
-`cell_centers`, `contour`, `slice` and `slice_plane` over its box set, each
-checked to give what it gives box by box; `statistics`, `entropy`, `probe`, `voxelize`,
+`cell_centers`, `contour`, `slice`, `slice_plane` and `project` over its box
+set, each checked to give what it gives box by box; `statistics`, `entropy`, `probe`, `voxelize`,
 `ghost_cells`, `update_ghosts` and `average_down` their own way. Any other
 filter refuses a hierarchy, by its name: run it on `amr.box_set()`, on each box
 (`for level, box in amr`), or on a level (`amr.levels[k]`). On AMR-Wind's
@@ -160,6 +160,21 @@ share a view of the field's one array, nothing copied:
 ```python
 amr = amr.with_field("speed", td.magnitude(amr, "velocity"))
 ```
+
+A contour needs values on points, and an AMR code's fields are on cells:
+`project` takes them there, each point the mean of its box's cells around it,
+found by index rather than through point links. The target space is a space's
+class (or a space of the box set):
+
+```python
+amr = amr.with_field("vorticity_p", td.project(amr, "mag_vorticity", td.H1))
+surface = td.contour(amr, "vorticity_p", 0.5)
+```
+
+A point on a face that boxes share takes each box's own mean, as box by box
+gives it, so neighbouring boxes can disagree there and a contour shows hairline
+seams along box faces; reading the neighbouring box's cells across the face
+(the plan's D7) is to come.
 
 `contour` and `slice` stack each group of same-shaped boxes into one
 structured grid, the layers of cells between boxes hidden, so flying edges runs

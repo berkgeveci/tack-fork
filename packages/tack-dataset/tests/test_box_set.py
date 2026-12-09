@@ -320,3 +320,40 @@ def test_stacked_fields_are_views_but_the_cut_one():
             np.testing.assert_array_equal(
                 tack.arrays.materialize(view.fields[name].values).numpy(),
                 copy.fields[name].values.numpy())
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_project_of_a_hierarchy_is_each_boxs(d):
+    """``project`` of a hierarchy's cell field to points (by index: each point the mean
+    of its box's cells around it) and of a point field to cells, over the box set,
+    gives each box's own projection, end to end, bit for bit; a space's class or a
+    space of the box set both name the target."""
+    amr = hierarchy(d)
+    boxes = _boxes(amr)
+    to_points = td.project(amr, "c", td.H1)
+    np.testing.assert_array_equal(
+        to_points.values.numpy(),
+        np.concatenate([td.project(b, "c", td.H1(b)).values.numpy() for b in boxes]))
+    data = amr.box_set(["c"])
+    np.testing.assert_array_equal(td.project(amr, "c", td.H1(data)).values.numpy(),
+                                  to_points.values.numpy())
+    to_cells = td.project(amr, "p", td.Constant)
+    np.testing.assert_array_equal(
+        to_cells.values.numpy(),
+        np.concatenate([td.project(b, "p", td.Constant(b)).values.numpy() for b in boxes]))
+    with pytest.raises(ValueError, match="space of its box set"):
+        td.project(amr, "c", td.H1(boxes[0]))
+
+
+def test_contour_of_a_hierarchys_cell_field():
+    """A cell field contoured through its projection: project, with_field, contour, the
+    cells each box makes from its own projection."""
+    amr = hierarchy(3)
+    moved = amr.with_field("cp", td.project(amr, "c", td.H1))
+    whole = td.contour(moved, "cp", 1.6)
+    parts = []
+    for b in _boxes(amr):
+        b.fields["cp"] = td.project(b, "c", td.H1(b))
+        parts.append(td.contour(b, "cp", 1.6))
+    assert whole.num_cells > 0
+    assert _cells_by_corners(whole) == _appended_cells(parts)
