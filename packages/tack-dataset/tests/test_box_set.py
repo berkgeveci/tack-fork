@@ -451,3 +451,37 @@ def test_gradients_and_flow_quantities_of_a_hierarchy_are_the_boxes(d):
             td.gradients(amr, "p", level=level).values.numpy(),
             np.concatenate([td.gradients(b, "p").values.numpy()
                             for lv, b in amr if lv == level]))
+
+
+@tack.kernel
+def _listed_face_points(faces, out):
+    for s in range(faces.total):
+        b, i, j, k = faces.point(s)
+        out[s, 0] = b
+        out[s, 1] = i
+        out[s, 2] = j
+        out[s, 3] = k
+
+
+@pytest.mark.parametrize("cells", [(1, 1, 1), (1, 3, 2), (3, 1, 4), (4, 5, 6), (3, 4, 0),
+                                   (1, 1, 0), (5, 1, 0)])
+def test_face_points_are_each_point_with_a_cell_outside_its_box(cells):
+    """Projection across faces recomputes only the points on boxes' faces
+    (``_FacePoints``): each point with a cell around it outside its box, once, in
+    every box of a group (a 2D box, ``cz`` 0 here, one point layer)."""
+    from tack.dataset.algorithms._amr_faces import _FacePoints
+    from tack.dataset.algorithms.project import _GridPoints
+
+    cx, cy, cz = cells
+    nz = cz + 1 if cz else 1
+    boxes = tack.array(np.array([4, 1], np.int64), tack.i64)
+    grid = _GridPoints(cx, cy, max(cz, 1), cx + 1, cy + 1, nz, boxes,
+                       tack.zeros((5,), tack.i64), tack.zeros((5,), tack.i64))
+    faces = _FacePoints(grid)
+    out = tack.empty((faces.total, 4), tack.i64)
+    _listed_face_points(faces, out)
+    listed = sorted(map(tuple, out.numpy().tolist()))
+    expected = sorted((b, i, j, k) for b in range(2) for k in range(nz)
+                      for j in range(cy + 1) for i in range(cx + 1)
+                      if i in (0, cx) or j in (0, cy) or (cz and k in (0, cz)))
+    assert listed == expected
