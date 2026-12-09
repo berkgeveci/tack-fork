@@ -24,9 +24,12 @@ Filters skip hidden cells (``visible``), and ``remove_ghosts`` takes the
 duplicates out at the end.
 """
 
+import weakref
+
 import numpy as np
 
 import tack
+from tack import arrays
 from tack.algorithms.scan import exclusive_scan
 from tack.arrays import materialize, size_of
 from tack.runtime.dispatch import (
@@ -348,15 +351,37 @@ def _any_bit(marks, bit, n, found):
 _ANY_CHUNK = tack.constant(4096, tack.i64)
 
 
+# _has's answers, by the marks (weakly) and the token of their contents then.
+_HAS = weakref.WeakKeyDictionary()
+
+
 def _has(marks, bit):
     """Whether any of ``marks`` (or ``None``) has ``bit``: a flag per chunk of the
-    marks, the few of them read on the host."""
+    marks, the few of them read on the host. The answer is kept with the marks
+    while their contents' token (``arrays._revision``) stays the same: a box set
+    keeps its joined marks, and every filter of it asks (AMR-Wind's 183M marks
+    were 59 ms a call on Metal)."""
     if marks is None or marks.shape[0] == 0:
         return False
+    try:
+        token = arrays._revision(marks)
+        kept = _HAS.get(marks)
+    except TypeError:                       # not weakly referable: not kept
+        token, kept = None, None
+    if kept is not None and kept[0] == token and bit in kept[1]:
+        return kept[1][bit]
     n = int(marks.shape[0])
     found = tack.empty((-(-n // int(_ANY_CHUNK)),), tack.i32)
     _any_bit(marks, bit, n, found)
-    return bool(found.numpy().max())
+    answer = bool(found.numpy().max())
+    if token is not None:
+        answers = kept[1] if kept is not None and kept[0] == token else {}
+        answers[bit] = answer
+        try:
+            _HAS[marks] = (token, answers)
+        except TypeError:
+            pass
+    return answer
 
 
 @tack.func
