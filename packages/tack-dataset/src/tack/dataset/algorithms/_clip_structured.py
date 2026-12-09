@@ -17,14 +17,21 @@ ends and weights, its cells in the same order, bit for bit, without keys, a sort
 or a merge. Which slots are used is the cells' to say, as in the general path:
 whether a corner is at the value is decided cell by cell (``_cell_case``)."""
 
+import numpy as np
+
 import tack
 from tack.algorithms.scan import exclusive_scan
 from tack.dataset.algorithms._common import _close, _crossing, _first_end
 from tack.dataset.algorithms.clip import _case
 from tack.dataset.carry import Interpolate, Pieces, carry
 from tack.dataset.topology import UnstructuredTopology
+from tack.runtime.dispatch import get_backend
 
 __all__ = ["clip_structured", "steps_of"]
+
+# Whether cut cells are written by a launch of their own: on GPUs (None), or always
+# or never (a test takes the GPUs' way on the CPU).
+_SPLIT = None
 
 # A hexahedron's corner k at offset (_VX[k], _VY[k], _VZ[k]) from its first.
 _VX = tack.constant((0, 1, 1, 0, 0, 1, 1, 0), tack.i32)
@@ -108,15 +115,20 @@ def _edge_code(cells, c, ka, kb):
 
 @tack.kernel
 def _structured_counts(cells, values, value, invert, data, cases, remap, counts, kept_case,
-                       kept_record, marks, hidden):
+                       kept_record, marks, hidden, split, cut, base, cut_count, g):
     # clip's _clip_counts, each cell's case and record kept for the emit pass, which
-    # then reads no values.
+    # then reads no values; with ``split``, each cut cell's index in the group's
+    # iteration space listed (``cut`` from ``base``, ``cut_count[g]`` of them).
     for c in cells:
         e = cells.entity_id(c)
         case, at = _case(cells, c, e, values, value, invert, cases, remap, marks, hidden)
         kept_case[e] = tack.u8(case)
         kept_record[e] = at
         counts[e] = _counts_of(cells, case, at, invert, data)
+        full = (1 << cells.NUM_POINTS) - 1
+        if split == 1 and case != 0 and case != full:
+            slot = tack.atomic_add(cut_count, g, 1)
+            cut[base + slot] = tack.i32(c[0] + cells.cx * (c[1] + cells.cy * c[2]))
 
 
 @tack.func
@@ -153,7 +165,8 @@ def _counts_of(cells, case, at, invert, data):
 @tack.func
 def _emit_structured_cell(cells, c, e, first, kept_case, kept_record, invert, data, edges,
                           remap, whole_type, whole_order, types, offsets, connectivity,
-                          sources, centroid_offsets, centroid_cells, members, flags, ncent):
+                          sources, centroid_offsets, centroid_cells, members, flags, ncent,
+                          skip_cut):
     # clip's _emit_cell from the case and record the counts kept, its crossings
     # written as their slots (below every centroid's placeholder: -(ncent + slot))
     # and the slots it uses marked.
@@ -166,6 +179,8 @@ def _emit_structured_cell(cells, c, e, first, kept_case, kept_record, invert, da
     member = first[4]
     whole = case == full if invert == 0 else case == 0
     dropped = case == 0 if invert == 0 else case == full
+    if skip_cut == 1 and not whole:
+        dropped = True              # written by _cut_emit, a launch of cut cells alone
     if whole:
         types[cell] = tack.u8(whole_type)
         offsets[cell] = conn
@@ -226,13 +241,32 @@ def _emit_structured_cell(cells, c, e, first, kept_case, kept_record, invert, da
 @tack.kernel
 def _structured_emit(cells, kept_case, kept_record, invert, data, edges, remap, whole_type,
                      whole_order, batch, batch_starts, local, types, offsets, connectivity,
-                     sources, centroid_offsets, centroid_cells, members, flags, ncent):
+                     sources, centroid_offsets, centroid_cells, members, flags, ncent,
+                     skip_cut):
     for c in cells:
         e = cells.entity_id(c)
         _emit_structured_cell(cells, c, e, batch_starts[e // batch] + local[e], kept_case,
                               kept_record, invert, data, edges, remap, whole_type,
                               whole_order, types, offsets, connectivity, sources,
-                              centroid_offsets, centroid_cells, members, flags, ncent)
+                              centroid_offsets, centroid_cells, members, flags, ncent,
+                              skip_cut)
+
+
+@tack.kernel
+def _cut_emit(cells, cut, base, count, kept_case, kept_record, invert, data, edges, remap,
+              whole_type, whole_order, batch, batch_starts, local, types, offsets,
+              connectivity, sources, centroid_offsets, centroid_cells, members, flags, ncent):
+    # The group's cut cells alone (``cut[base:base + count]``, each by its index in
+    # the group's iteration space), so a GPU's SIMD groups run their table walks
+    # together rather than beside cells kept whole or dropped.
+    for t in range(count):
+        q = tack.i64(cut[base + t])
+        c = [q % cells.cx, (q // cells.cx) % cells.cy, q // (cells.cx * cells.cy)]
+        e = cells.entity_id(c)
+        _emit_structured_cell(cells, c, e, batch_starts[e // batch] + local[e], kept_case,
+                              kept_record, invert, data, edges, remap, whole_type,
+                              whole_order, types, offsets, connectivity, sources,
+                              centroid_offsets, centroid_cells, members, flags, ncent, 0)
 
 
 @tack.kernel
@@ -296,9 +330,15 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
     counts = tack.empty((n,), tack.vec(general._KINDS, tack.u8))
     kept_case = tack.empty((n,), tack.u8)
     kept_record = tack.empty((n,), tack.i32)
-    for group, (table, cases, _, remap, _, _) in groups:
+    # On a GPU the cut cells are written by a launch of their own (_cut_emit).
+    split = int(get_backend().supports_workgroups if _SPLIT is None else _SPLIT)
+    cut = tack.empty((n if split else 1,), tack.i32)
+    cut_count = tack.zeros((len(groups),), tack.i32)
+    bases = np.concatenate([[0], np.cumsum([g.count for g, _ in groups])]).astype(np.int64)
+    for k, (group, (table, cases, _, remap, _, _)) in enumerate(groups):
         _structured_counts(group.view(), values, float(value), invert, table, cases, remap,
-                           counts, kept_case, kept_record, marks, hidden)
+                           counts, kept_case, kept_record, marks, hidden, split, cut,
+                           int(bases[k]) if split else 0, cut_count, k)
     local = tack.empty((n,), tack.vec(general._KINDS, tack.u16))
     general._batch_offsets(counts, local, batch_totals, n, batch)
     del counts
@@ -327,12 +367,18 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
     members = tack.empty((n_members,), odt)
     num_points = data.num_points
     flags = tack.zeros((4 * num_points,), tack.u8)
-    for group, (table, cases, edges, remap, whole_type, whole_order) in groups:
+    cuts = cut_count.numpy() if split else None
+    for k, (group, (table, cases, edges, remap, whole_type, whole_order)) in enumerate(groups):
         _structured_emit(group.view(), kept_case, kept_record, invert, table, edges, remap,
                          whole_type, whole_order, batch, batch_starts, local, types, offsets,
                          connectivity, sources, centroid_offsets, centroid_cells, members,
-                         flags, n_centroids)
-    del batch_starts, local, kept_case, kept_record
+                         flags, n_centroids, split)
+        if split and cuts[k]:
+            _cut_emit(group.view(), cut, int(bases[k]), int(cuts[k]), kept_case,
+                      kept_record, invert, table, edges, remap, whole_type, whole_order,
+                      batch, batch_starts, local, types, offsets, connectivity, sources,
+                      centroid_offsets, centroid_cells, members, flags, n_centroids)
+    del batch_starts, local, kept_case, kept_record, cut
     _close(offsets, n_cells, n_conn)
     _close(centroid_offsets, n_centroids, n_members)
 
