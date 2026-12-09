@@ -64,6 +64,8 @@ algorithms that work on them are in [Algorithms](algorithms.md).
 
 ::: tack.dataset.UnstructuredTopology
 
+::: tack.dataset.BoxSetTopology
+
 ::: tack.dataset.polyhedra
     options: {members: false}
 

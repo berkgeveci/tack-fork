@@ -1,0 +1,152 @@
+# SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""The box set (``tack.dataset.box_set``): an AMR hierarchy's image boxes as one
+dataset. Its cells, points and positions are the boxes' end to end; the filters that
+take a hierarchy over it give what they give box by box, joined in the boxes' order
+(``docs/design/plans/amr-box-sets.md``, D5); a filter that does not take one refuses
+it by name."""
+
+import numpy as np
+import pytest
+from test_amr import amr_of, image
+
+import tack
+import tack.dataset as td
+from tack.dataset.amr import AMRDataSet
+
+pytestmark = pytest.mark.quick
+
+#: Three levels, ratio 2, in 2D and in 3D: two root boxes, level-1 boxes of two shapes
+#: (one across the root boxes' seam), a level-2 box; refined cells under each.
+SPECS = {
+    2: [[((0, 0), (4, 8)), ((4, 0), (4, 8))],
+        [((2, 2), (4, 4)), ((6, 2), (2, 4)), ((2, 10), (8, 4))],
+        [((6, 6), (4, 4))]],
+    3: [[((0, 0, 0), (4, 4, 4)), ((4, 0, 0), (4, 4, 4))],
+        [((2, 2, 2), (4, 4, 2)), ((6, 2, 2), (4, 4, 2)), ((2, 2, 4), (2, 2, 2))],
+        [((6, 6, 6), (4, 2, 2))]],
+}
+
+
+def _with_vectors(box):
+    """``box`` with a point vector field ``v``: its points' positions, turned."""
+    x = box.positions().astype(np.float32)
+    v = np.stack([-x[:, 1], x[:, 0], 0.5 * x[:, 0] + 0.25], axis=1).astype(np.float32)
+    box.fields["v"] = td.Field(td.H1(box), tack.array(v, tack.vec3()))
+    return box
+
+
+def hierarchy(d):
+    levels = [[_with_vectors(image(lo, cells, h)) for lo, cells in level]
+              for level, h in zip(SPECS[d], (1.0, 0.5, 0.25))]
+    return amr_of(levels, [2, 2])
+
+
+def _boxes(amr):
+    return [box for _, box in amr]
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_the_box_set_is_the_boxes_end_to_end(d):
+    """Its cells and points are the boxes', end to end: counts, positions (each corner
+    read in its own box, each point by its id), cell and point fields and marks."""
+    amr = hierarchy(d)
+    data = amr.box_set()
+    boxes = _boxes(amr)
+    assert data.num_cells == sum(b.num_cells for b in boxes)
+    assert data.num_points == sum(b.num_points for b in boxes)
+    np.testing.assert_array_equal(data.positions(),
+                                  np.concatenate([b.positions() for b in boxes]))
+    for name in ("c", "p", "v"):
+        np.testing.assert_array_equal(
+            data.fields[name].values.numpy(),
+            np.concatenate([b.fields[name].values.numpy() for b in boxes]))
+    np.testing.assert_array_equal(data.ghosts.cells.numpy(),
+                                  np.concatenate([b.ghosts.cells.numpy() for b in boxes]))
+    # Every cell's corners, as the views read them: cell_centers below holds them to
+    # the boxes'; here the cells are as many as the groups say.
+    assert sum(g.count for g in data.topology.groups()) == data.num_cells
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_cell_centers_and_magnitude_of_a_hierarchy_are_the_boxes(d):
+    """``cell_centers`` and ``magnitude`` of a hierarchy, over its box set, are the
+    boxes' own, end to end, bit for bit."""
+    amr = hierarchy(d)
+    boxes = _boxes(amr)
+    centers = td.cell_centers(amr)
+    np.testing.assert_array_equal(
+        centers.values.numpy(), np.concatenate([td.cell_centers(b).values.numpy()
+                                                for b in boxes]))
+    lengths = td.magnitude(amr, "v")
+    np.testing.assert_array_equal(
+        lengths.values.numpy(), np.concatenate([td.magnitude(b, "v").values.numpy()
+                                                for b in boxes]))
+
+
+@pytest.mark.parametrize("d", [2, 3])
+@pytest.mark.parametrize("field, lower, upper", [("c", 1.0, 3.5), ("p", 0.5, 2.0)])
+def test_threshold_of_a_hierarchy_is_the_boxes_appended(d, field, lower, upper):
+    """``threshold`` of a hierarchy, over its box set, keeps the cells box by box
+    keeps, refined cells left out: the boxes' outputs appended in the boxes' order,
+    points, cells and fields bit for bit."""
+    amr = hierarchy(d)
+    whole = td.threshold(amr, field, lower, upper)
+    parts = [td.threshold(b, field, lower, upper) for b in _boxes(amr)]
+    assert whole.num_cells == sum(p.num_cells for p in parts) > 0
+    np.testing.assert_array_equal(whole.positions(),
+                                  np.concatenate([p.positions() for p in parts]))
+    offsets = np.cumsum([0] + [p.num_points for p in parts])[:-1]
+    connectivity = np.concatenate([
+        np.asarray(p.topology.connectivity.numpy(), np.int64) + o
+        for p, o in zip(parts, offsets)])
+    np.testing.assert_array_equal(np.asarray(whole.topology.connectivity.numpy(), np.int64),
+                                  connectivity)
+    for name in ("c", "p", "v"):
+        np.testing.assert_array_equal(
+            whole.fields[name].values.numpy(),
+            np.concatenate([p.fields[name].values.numpy() for p in parts]))
+    # No refined cell is kept: the whole hierarchy's cells, each counted once.
+    refined = sum(int(((b.ghosts.cells.numpy() & td.Ghosts.REFINEDCELL) != 0).sum())
+                  for b in _boxes(amr))
+    assert refined > 0
+
+
+def test_filters_not_on_the_list_refuse_a_hierarchy_by_name():
+    """A filter that does not take a hierarchy says so, by its name, with the box set,
+    the box loop and the filters that do take one; one outside ``on_inputs_device``
+    says so too, through the attribute it reached for."""
+    amr = hierarchy(3)
+    with pytest.raises(TypeError, match=r"contour\(\) does not take an AMRDataSet.*box_set"):
+        td.contour(amr, "p", 1.0)
+    with pytest.raises(TypeError, match=r"slice\(\) does not take an AMRDataSet"):
+        td.slice(amr, (1, 1, 1), (0, 0, 1))
+    with pytest.raises(AttributeError, match=r"does not take an AMRDataSet.*\.fields"):
+        _ = amr.fields
+    assert not hasattr(amr, "topology")
+    # The box set itself is a dataset: any filter runs over it.
+    assert td.contour(amr.box_set(), "p", 1.0).num_cells > 0
+    assert isinstance(amr, AMRDataSet)
+
+
+def test_a_box_set_refuses_boxes_other_than_images():
+    """Rectilinear or curvilinear boxes are refused, naming the box loop."""
+    from test_amr import hierarchy as amr_hierarchy
+
+    amr = amr_hierarchy("rectilinear", d=3)
+    with pytest.raises(NotImplementedError, match="image boxes"):
+        amr.box_set()
+
+
+def test_box_sets_across_mpi_ranks(mpiexec):
+    """Over 2 and 3 MPI ranks, a rank holding no boxes among the cases
+    (``_box_set_mpi.py``), every rank on this test's device."""
+    import os
+
+    from tack.runtime.dispatch import get_backend
+
+    script = os.path.join(os.path.dirname(__file__), "_box_set_mpi.py")
+    for ranks in (2, 3):
+        run = mpiexec(ranks, script, get_backend().name)
+        assert run.returncode == 0 and run.stdout.count("ok:") == 4, run.stdout + run.stderr

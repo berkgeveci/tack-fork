@@ -48,6 +48,16 @@ from tack.dataset.topology import StructuredTopology
 __all__ = ["AMRDataSet"]
 
 
+def _refused(what):
+    """What a filter that does not take a hierarchy says, naming itself."""
+    from tack.dataset.box_set import FILTERS
+
+    return (f"{what} does not take an AMRDataSet. Run it on the hierarchy's box set, "
+            f"amr.box_set(), on each box (for level, box in amr), or on one level "
+            f"(amr.levels[k], if it takes a PartitionedDataSet). Filters that take a "
+            f"hierarchy: {', '.join(FILTERS)}.")
+
+
 class AMRDataSet:
     """Levels of structured boxes, each level finer than the one before: a
     block-structured AMR hierarchy, as VTK's ``vtkOverlappingAMR`` and AMReX's.
@@ -143,6 +153,37 @@ class AMRDataSet:
     def __repr__(self):
         counts = [len(self._boxes[level]) for level in range(self.num_levels)]
         return f"AMRDataSet({self.num_levels} levels, boxes {counts})"
+
+    def box_set(self, fields=None):
+        """This rank's boxes as one ``DataSet`` (``tack.dataset.box_set``): every box's
+        cells and points end to end, the fields ``fields`` (all by default) and marks
+        joined, refined and hidden cells masked. Image boxes of 2 or 3 dimensions on
+        one device. The filters that take a hierarchy (``box_set.FILTERS``) run over
+        it; any filter runs over it as over a dataset."""
+        from tack.dataset.box_set import box_set
+
+        return box_set(self, fields)
+
+    # -- what filters see ------------------------------------------------
+
+    def _check_call(self, name):
+        """Refuse a filter that does not take a hierarchy (``on_inputs_device`` asks),
+        by its name, saying which do and what to do instead."""
+        from tack.dataset.box_set import FILTERS
+
+        if name not in FILTERS:
+            raise TypeError(_refused(f"{name}()"))
+
+    _DATASET_ONLY = frozenset(("fields", "topology", "geometry", "ghosts", "num_cells",
+                               "num_points", "origin", "id_dtype", "dtype", "sets",
+                               "positions", "unit", "time", "time_unit"))
+
+    def __getattr__(self, name):
+        # What a dataset has and a hierarchy does not: a filter that reached for it
+        # does not take one (filters outside on_inputs_device, which asks first).
+        if name in AMRDataSet._DATASET_ONLY:
+            raise AttributeError(_refused("This") + f" (it asked for .{name})")
+        raise AttributeError(f"'AMRDataSet' object has no attribute {name!r}")
 
     def _as_pieces(self):
         """This rank's boxes of every level, as one ``PartitionedDataSet``: what a

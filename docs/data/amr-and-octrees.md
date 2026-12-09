@@ -126,9 +126,35 @@ Making the hierarchy computes each box's ghost marks:
 
 So every region and every location belongs to exactly one box, at the
 finest level that holds it. Reductions over the hierarchy count each once.
-Filters run per box and leave refined cells out of what they make. The
-boxes the hierarchy holds are copies of those you gave, with these marks,
-sharing their topology, geometry and fields.
+Filters leave refined cells out of what they make. The boxes the hierarchy
+holds are copies of those you gave, with these marks, sharing their topology,
+geometry and fields.
+
+### Filters over every box at once
+
+`amr.box_set()` is the hierarchy's boxes as one `DataSet`, over a
+`BoxSetTopology`: every box's cells and points end to end, in the hierarchy's
+order, with the fields and marks joined, so refined cells are masked as they
+are in each box. Positions are implicit, each box's from its image. Any filter
+runs over it as over any dataset, every box in one launch.
+
+```python
+data = amr.box_set()                     # image boxes, 2D or 3D
+kept = td.threshold(amr, "density", 0.5, 2.0)   # over the box set, one dataset
+speed = td.magnitude(amr, "velocity")           # a field on the box set's points
+```
+
+Some filters take the hierarchy itself: `threshold`, `magnitude` and
+`cell_centers` over its box set, each checked to give what it gives box by
+box, joined in the boxes' order; `statistics`, `entropy`, `probe`, `voxelize`,
+`ghost_cells`, `update_ghosts` and `average_down` their own way. Any other
+filter refuses a hierarchy, by its name: run it on `amr.box_set()`, on each box
+(`for level, box in amr`), or on a level (`amr.levels[k]`). On AMR-Wind's
+183M cells over 15,598 boxes, on the CPU, a threshold takes 0.43 s over the box
+set against 13.6 s box by box, and on Metal 0.85 s against 86 s.
+
+Over MPI ranks, a rank's box set holds its own boxes; `threshold` gives a
+`PartitionedDataSet` of one dataset a rank.
 
 Over MPI ranks, each rank passes its own boxes of each level and a `world`
 (see [Blocks and worlds](../communication/blocks-and-worlds.md)). The

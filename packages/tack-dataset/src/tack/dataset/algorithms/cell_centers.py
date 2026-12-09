@@ -29,7 +29,13 @@ def cell_centers(data):
     A polyhedron, polygon or polyline has no parametric center: its center is its
     *cell point*, the mean of its distinct points, where its interpolation fans
     its faces from. That is not the centroid either, unless the points are
-    spread evenly."""
+    spread evenly.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``): every box's cells at
+    once, a field on the set's cells."""
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [])
     out = _vectors(data.num_cells, data.dtype)
     if getattr(data.topology, "reference_cells", True):
         for_each(_centers, data, "cells", out)

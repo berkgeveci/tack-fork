@@ -63,7 +63,19 @@ def threshold(data, field, lower, upper, all_points=True, fields=None, subdivisi
     meets it, each cut into ``subdivision`` lattice steps (by default the largest
     order of the field and the geometry; with ``tolerance``, in the field's unit,
     the fewest whose estimated error is within it).
+
+    Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``):
+    every box at once, refined cells left out, one dataset (over MPI ranks, a
+    ``PartitionedDataSet`` of one a rank).
     """
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        from tack.dataset.partitioned import PartitionedDataSet
+
+        out = threshold(data.box_set(), field, lower, upper, all_points, fields, subdivision,
+                        tolerance)
+        return PartitionedDataSet([out], data.world) if data.world.size > 1 else out
     lower, upper = (_in_unit_of(_field(data, field), v, "threshold's bounds")
                     for v in (lower, upper))
     field = _field(data, field)

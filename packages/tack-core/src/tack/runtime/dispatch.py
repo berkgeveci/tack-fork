@@ -323,12 +323,21 @@ def on_inputs_device(func):
     Arrays on two devices are refused under ``func``'s name (a constructor's
     under its class's), rather than under the name of whichever internal
     kernel meets them first.
+
+    A first argument whose class has ``_check_call(obj, name)`` is asked
+    first, with ``func``'s name, and may refuse the call (an AMR hierarchy
+    refuses the filters that do not take one, by their names).
     """
     what = (func.__qualname__.removesuffix(".__init__") if func.__name__ == "__init__"
             else func.__name__) + "()"
+    name = func.__name__
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
+        if args:
+            check = getattr(type(args[0]), "_check_call", None)
+            if check is not None:
+                check(args[0], name)
         dev = same_device(what, (*args, *kwargs.values()))
         if dev is None or dev is get_backend():   # already where it runs: no scope to push
             return func(*args, **kwargs)

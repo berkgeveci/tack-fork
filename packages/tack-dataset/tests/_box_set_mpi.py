@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""``test_box_set``'s check under MPI: ``mpiexec -n 3 python _box_set_mpi.py [device]``.
+Each rank holds a share of each level's boxes (dealt in turn, or to every rank but
+the last); over its box set, ``threshold``, ``cell_centers`` and ``magnitude`` give
+on every rank what its boxes give one by one, and the cells ``threshold`` keeps over
+the ranks are one process's. Rank 0 prints ``ok`` for each case or fails."""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import numpy as np
+import test_box_set as case
+from mpi4py import MPI
+from test_amr import amr_of, image
+
+import tack
+import tack.dataset as td
+from tack import communication as tc
+
+
+def shared(world, d, deal):
+    levels = []
+    for level, h in zip(case.SPECS[d], (1.0, 0.5, 0.25)):
+        made = [case._with_vectors(image(lo, cells, h)) for lo, cells in level]
+        if deal == "cards":
+            mine = made[world.rank::world.size]
+        else:                                   # "idle": the last rank holds none
+            mine = (np.array_split(np.arange(len(made)), world.size - 1)[world.rank]
+                    if world.rank < world.size - 1 else [])
+            mine = [made[i] for i in mine]
+        levels.append(mine)
+    return amr_of(levels, [2, 2], world=world)
+
+
+def main():
+    comm = MPI.COMM_WORLD
+    tack.set_default_device(sys.argv[1] if len(sys.argv) > 1 else "cpu")
+    world = tc.World(comm)
+    for d in (2, 3):
+        alone = case.hierarchy(d)
+        expected = td.threshold(alone, "c", 1.0, 3.5).num_cells
+        for deal in ("cards", "idle"):
+            amr = shared(world, d, deal)
+            boxes = [box for _, box in amr]
+            out = td.threshold(amr, "c", 1.0, 3.5)
+            assert isinstance(out, td.PartitionedDataSet) and len(list(out)) == 1
+            mine = next(iter(out))
+            parts = [td.threshold(b, "c", 1.0, 3.5) for b in boxes]
+            assert mine.num_cells == sum(p.num_cells for p in parts)
+            if parts:
+                np.testing.assert_array_equal(
+                    mine.positions(), np.concatenate([p.positions() for p in parts]))
+            centers = td.cell_centers(amr).values.numpy().reshape(-1, 3)
+            lengths = td.magnitude(amr, "v").values.numpy()
+            if boxes:
+                np.testing.assert_array_equal(centers, np.concatenate(
+                    [td.cell_centers(b).values.numpy().reshape(-1, 3) for b in boxes]))
+                np.testing.assert_array_equal(lengths, np.concatenate(
+                    [td.magnitude(b, "v").values.numpy() for b in boxes]))
+            else:
+                assert len(centers) == 0 and len(lengths) == 0
+            total = comm.allreduce(mine.num_cells)
+            assert total == expected, (d, deal, total, expected)
+            if comm.rank == 0:
+                print(f"ok: {d}D, {deal}, {comm.size} ranks, {total} cells kept", flush=True)
+
+
+if __name__ == "__main__":
+    main()

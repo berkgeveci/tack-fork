@@ -1,0 +1,396 @@
+# SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""A box set: an AMR hierarchy's image boxes as one dataset, so that a filter written
+for any dataset runs over every box at once (``docs/design/plans/amr-box-sets.md``,
+D1 and D2).
+
+- **Cells and points** are every box's, end to end in the hierarchy's order -- the
+  layout of its joined fields and marks (``tack.arrays._joined``) -- so a box's cell
+  ``c`` is the set's cell ``cell_start[box] + c``, and its points likewise. Points on
+  faces boxes share are each box's own, as they are box by box.
+- **One launch group per box shape.** A group's view walks ``(cx, cy, cz * boxes)``
+  (2D: ``(cx, cy * boxes)``): the box is ``boxes[k // cz]`` of the group's list, its
+  own ``k`` is ``k % cz``. Nothing is padded and nothing is searched.
+- **Not a structured topology**, so filters take their general paths, through views.
+- **Positions are implicit** (``_BoxSetPoints``), each box's from its image: a cell's
+  corners are read in its own box (``_BoxPointAddress``), a point by its id through a
+  table of 512-point buckets, each holding the first box that starts in it.
+- **Fields are the hierarchy's joined arrays, the marks its joined marks**, so refined
+  and hidden cells are masked as they are in each box.
+
+Image boxes of 2 or 3 dimensions on one device. Over MPI ranks a rank's box set
+holds its own boxes (D9). ``AMRDataSet.box_set`` makes one; the filters that take a
+hierarchy (``FILTERS``) run over it."""
+
+import numpy as np
+
+import tack
+from tack import arrays
+from tack.arrays import _Implicit, _metadata
+from tack.dataset import ids, shapes
+from tack.dataset.topology import _Topology
+from tack.dataset.views import DomainGroup
+
+__all__ = ["FILTERS", "BoxSetTopology", "box_set"]
+
+#: The filters that take an ``AMRDataSet``, running over its box set or, for the
+#: hierarchy-aware ones, its own way; each on the list with a test that it gives what
+#: it gives box by box (D5). Any other filter refuses a hierarchy by name.
+FILTERS = ("average_down", "cell_centers", "entropy", "ghost_cells", "magnitude", "probe",
+           "statistics", "threshold", "update_ghosts", "voxelize")
+
+
+class _BoxSetQuads:
+    """The cells of a group of same-shaped 2D boxes, by ``c = (i, j)``, ``j`` running
+    through the group's boxes one after another (``j // cy`` the box in the group's
+    list ``boxes``, ``j % cy`` its own j)."""
+
+    __tack_iterate__ = ("cx", "cyb")
+
+    def __init__(self, cx, cy, cz, boxes, cell_start, point_start, num_cells):
+        self.cx = cx
+        self.cy = cy
+        self.nx = cx + 1
+        self.cyb = cy * boxes.shape[0]
+        self.boxes = boxes
+        self.cell_start = cell_start
+        self.point_start = point_start
+        self.num_cells = num_cells
+
+    @tack.func
+    def point_id(self, c, j):
+        a, b = self._corner(j)
+        box = self.boxes[c[1] // self.cy]
+        return self.point_start[box] + (c[0] + a) + (c[1] % self.cy + b) * self.nx
+
+    @tack.func
+    def entity_id(self, c):
+        box = self.boxes[c[1] // self.cy]
+        return self.cell_start[box] + c[0] + self.cx * (c[1] % self.cy)
+
+    @tack.func
+    def index(self, c):
+        return c[0] + self.cx * c[1]
+
+    @tack.func
+    def point_box(self, c):
+        """The box cell ``c`` is in, whose image gives its corners' positions."""
+        return self.boxes[c[1] // self.cy]
+
+    @tack.func
+    def point_index(self, c, j):
+        """Corner ``j``'s (i, j, k) in its cell's box."""
+        a, b = self._corner(j)
+        return [c[0] + a, c[1] % self.cy + b, 0]
+
+
+class _BoxSetHexahedra:
+    """The cells of a group of same-shaped 3D boxes, by ``c = (i, j, k)``, ``k`` running
+    through the group's boxes one after another (``k // cz`` the box in the group's
+    list ``boxes``, ``k % cz`` its own k)."""
+
+    __tack_iterate__ = ("cx", "cy", "czb")
+
+    def __init__(self, cx, cy, cz, boxes, cell_start, point_start, num_cells):
+        self.cx = cx
+        self.cy = cy
+        self.cz = cz
+        self.nx = cx + 1
+        self.ny = cy + 1
+        self.czb = cz * boxes.shape[0]
+        self.boxes = boxes
+        self.cell_start = cell_start
+        self.point_start = point_start
+        self.num_cells = num_cells
+
+    @tack.func
+    def point_id(self, c, j):
+        a, b, d = self._corner(j)
+        box = self.boxes[c[2] // self.cz]
+        k = c[2] % self.cz
+        return self.point_start[box] + (c[0] + a) + ((c[1] + b) + (k + d) * self.ny) * self.nx
+
+    @tack.func
+    def entity_id(self, c):
+        box = self.boxes[c[2] // self.cz]
+        k = c[2] % self.cz
+        return self.cell_start[box] + c[0] + self.cx * (c[1] + self.cy * k)
+
+    @tack.func
+    def index(self, c):
+        return c[0] + self.cx * (c[1] + self.cy * c[2])
+
+    @tack.func
+    def point_box(self, c):
+        """The box cell ``c`` is in, whose image gives its corners' positions."""
+        return self.boxes[c[2] // self.cz]
+
+    @tack.func
+    def point_index(self, c, j):
+        """Corner ``j``'s (i, j, k) in its cell's box."""
+        a, b, d = self._corner(j)
+        return [c[0] + a, c[1] + b, c[2] % self.cz + d]
+
+
+#: log2 of the points in a bucket of ``_BoxSetPoints``' table: 512, fewer than a box
+#: of 8^3 cells has (9^3), so a bucket of such boxes spans at most two.
+_BUCKET_SHIFT = tack.constant(9)
+
+
+@tack.device_class
+class _BoxSetPoints(_Implicit):
+    """Every box's points end to end, each from its box's image.
+
+    Point ``p``'s box comes from a table of each bucket of ``2**_BUCKET_SHIFT``
+    points' first box (``first``), then as many steps as boxes start in the bucket
+    after it: one at most where every box has a bucket's points or more, as
+    AMR-Wind's do. (A binary search of its 15,598 boxes for every corner made
+    ``cell_quality`` 2.6 times slower.) The position is then the box's ``origin +
+    (i, j, k) * spacing``, as the box's own ``UniformCoordinates`` gives it. A cell's
+    corners need no search: ``get_box_ijk`` reads (i, j, k) of a box it is told."""
+
+    def __init__(self, starts, origin, spacing, dims, first, dtype):
+        self.starts = starts
+        self.origin = origin
+        self.spacing = spacing
+        self.dims = dims
+        self.first = first
+        _metadata(self, int(starts.numpy()[-1]), 3, dtype)
+
+    @tack.func
+    def get_box_ijk(self, b, at):
+        """The point at ``at`` = (i, j, k) of box ``b``."""
+        return [self.origin[3 * b] + at[0] * self.spacing[3 * b],
+                self.origin[3 * b + 1] + at[1] * self.spacing[3 * b + 1],
+                self.origin[3 * b + 2] + at[2] * self.spacing[3 * b + 2]]
+
+    @tack.func
+    def get(self, p):
+        b = self.first[p >> _BUCKET_SHIFT]
+        while self.starts[b + 1] <= p:
+            b += 1
+        local = p - self.starts[b]
+        nx = self.dims[3 * b]
+        ny = self.dims[3 * b + 1]
+        i = local % nx
+        j = (local // nx) % ny
+        k = local // (nx * ny)
+        return self.get_box_ijk(b, [i, j, k])
+
+
+class BoxSetTopology(_Topology):
+    """The cells of an AMR hierarchy's boxes as one topology, one launch group per
+    box shape (``tack.dataset.box_set``'s docstring). ``cells`` holds each box's cells
+    along each axis, ``(n, 3)`` in the hierarchy's order (a 2D box's third is 1);
+    ``dimension`` is 2 or 3."""
+
+    reference_cells = True
+    _STORED = ("cell_start", "point_start")
+
+    def __init__(self, cells, dimension, device):
+        cells = np.asarray(cells, np.int64).reshape(-1, 3)
+        if dimension not in (2, 3):
+            raise ValueError(f"a box set's boxes have 2 or 3 dimensions, not {dimension}")
+        self._dimension = int(dimension)
+        live = np.arange(3) < dimension
+        counts = np.prod(cells, axis=1)
+        points = np.prod(np.where(live, cells + 1, 1), axis=1)
+        #: Each box's cells along each axis.
+        self.box_cells = cells
+        self.num_cells = int(counts.sum())
+        self.num_points = int(points.sum())
+        self.id_dtype = ids.choose(None, max(self.num_points, 12 * self.num_cells, 1))
+        npt = self.id_dtype.numpy_dtype
+        kind = _BoxSetHexahedra if dimension == 3 else _BoxSetQuads
+        shape = shapes.Hexahedron if dimension == 3 else shapes.Quad
+        with device:
+            self.cell_start = tack.array(np.concatenate([[0], np.cumsum(counts)[:-1]])
+                                         .astype(npt), self.id_dtype)
+            self.point_start = tack.array(np.concatenate([[0], np.cumsum(points)[:-1]])
+                                          .astype(npt), self.id_dtype)
+            by_shape = {}
+            for b, box in enumerate(map(tuple, cells)):
+                by_shape.setdefault(box, []).append(b)
+            self._groups = []
+            start = 0
+            for (cx, cy, cz), members in sorted(by_shape.items()):
+                boxes = tack.array(np.asarray(members, npt), self.id_dtype)
+                count = cx * cy * cz * len(members)
+                self._groups.append(DomainGroup(
+                    kind, shape, (int(cx), int(cy), int(cz), boxes, self.cell_start,
+                                  self.point_start, count), count, start))
+                start += count
+        self._found_device = getattr(device, "_backend", device)
+
+    @property
+    def dimension(self):
+        """The boxes' dimension, 2 or 3, which a rank without boxes keeps too."""
+        return self._dimension
+
+    def groups(self):
+        return self._groups
+
+
+def _image_rows(boxes, dimension):
+    """Each box's image ``(origin, spacing, point dims)`` and cells, or ``None`` where
+    one is not an axis-aligned image."""
+    from tack.arrays import UniformCoordinates
+    from tack.dataset.spaces import H1
+
+    rows, cells = [], []
+    for box in boxes:
+        c = box.geometry.values
+        if (type(c) is not UniformCoordinates or c.ORIENTED
+                or not isinstance(box.geometry.space, H1) or box.geometry.space.order != 1):
+            return None
+        rows.append((c.ox, c.oy, c.oz, c.sx, c.sy, c.sz, *c.dims))
+        dims = list(box.topology.point_dims) + [1] * (3 - len(box.topology.point_dims))
+        cells.append([max(d - 1, 1) if a < dimension else 1 for a, d in enumerate(dims)])
+    return np.asarray(rows, np.float64).reshape(-1, 9), np.asarray(cells, np.int64)
+
+
+def _kind(field):
+    """``"cells"`` or ``"points"`` for a field a box set carries, else None."""
+    from tack.dataset.spaces import H1, Constant, Values
+
+    space = field.space
+    if isinstance(space, Constant) or (isinstance(space, Values) and space.on == "cells"):
+        return "cells"
+    if (isinstance(space, H1) and space.order == 1) or (
+            isinstance(space, Values) and space.on == "points"):
+        return "points"
+    return None
+
+
+def _schema(box):
+    """What a box set needs to make a field it has no values of (a rank without boxes):
+    per field it carries, ``(place, element type, width, unit, Values' place or
+    None)``."""
+    from tack.dataset.spaces import Values
+
+    out = {}
+    for name, field in box.fields.items():
+        kind = _kind(field)
+        if kind is not None:
+            values = field.values
+            out[name] = (kind, arrays.dtype_of(values), arrays.width_of(values), field.unit,
+                         field.space.on if isinstance(field.space, Values) else None)
+    return out
+
+
+def _parts(amr):
+    """``(topology, positions, frame, element type, device, fields)`` of ``amr``'s box
+    set, made once and kept on it: collective, every rank checking its boxes are images
+    on one device, and saying what its fields are, for a rank without boxes."""
+    from tack.dataset.amr import _box_device
+
+    if "_box_set_parts" in amr.__dict__:
+        return amr._box_set_parts
+    boxes = [box for _, box in amr]
+    found = _image_rows(boxes, amr.dimension) if boxes else (np.zeros((0, 9)),
+                                                             np.zeros((0, 3), np.int64))
+    devices = {_box_device(box) for box in boxes}
+    mine = None if not boxes else (found is not None and len(devices) == 1,
+                                   boxes[0].dtype, boxes[0]._frame(), _schema(boxes[0]))
+    every = [m for m in amr.world._allgather(mine) if m is not None]
+    if not all(m[0] for m in every):
+        raise NotImplementedError(
+            "a box set takes a hierarchy of axis-aligned image boxes, a rank's on one "
+            "device: run the filter on each box instead (for level, box in amr)")
+    dtype, frame, schema = ((every[0][1], every[0][2], every[0][3]) if every
+                            else (tack.get_default_float(), {}, {}))
+    rows, cells = found
+    if boxes:
+        device = devices.pop()
+        device = device if isinstance(device, tack.Device) else tack.device(device)
+    else:
+        # A rank without boxes makes its empty set where its filters will allocate.
+        from tack.runtime.dispatch import as_device, get_backend
+
+        device = as_device(get_backend())
+    with device:
+        topology = BoxSetTopology(cells, amr.dimension, device)
+        live = np.arange(3) < amr.dimension
+        points = np.prod(np.where(live, cells + 1, 1), axis=1)
+        starts = np.concatenate([[0], np.cumsum(points)]).astype(np.int64)
+        buckets = (int(starts[-1]) >> int(_BUCKET_SHIFT)) + 1
+        first = np.searchsorted(starts, np.arange(buckets, dtype=np.int64)
+                                << int(_BUCKET_SHIFT), side="right") - 1
+        positions = _BoxSetPoints(
+            tack.array(starts, tack.i64),
+            tack.array(rows[:, 0:3].reshape(-1).astype(dtype.numpy_dtype), dtype),
+            tack.array(rows[:, 3:6].reshape(-1).astype(dtype.numpy_dtype), dtype),
+            tack.array(rows[:, 6:9].reshape(-1).astype(np.int64), tack.i64),
+            tack.array(np.maximum(first, 0).astype(np.int64), tack.i64), dtype)
+    amr._box_set_parts = (topology, positions, frame, dtype, device, schema)
+    return amr._box_set_parts
+
+
+def box_set(amr, fields=None):
+    """``amr``'s boxes on this rank as one ``DataSet`` over a ``BoxSetTopology``: the
+    cell and point fields ``fields`` (all by default), each box's values end to end,
+    and the boxes' marks, refined and hidden cells masked as in each box. Positions are
+    implicit, each box's from its image. A field must be alike in every box: values on
+    cells (``Constant``) or points (``H1`` of order 1, or ``Values``), of one element
+    type, width and unit. Collective over the hierarchy's ranks the first time, when
+    the set's topology is made and kept on the hierarchy."""
+    from tack.dataset.dataset import DataSet, Field
+    from tack.dataset.ghosts import Ghosts
+    from tack.dataset.spaces import H1, Constant, Values
+
+    topology, positions, frame, dtype, device, schema = _parts(amr)
+    boxes = [box for _, box in amr]
+    with device:
+        data = DataSet(topology, positions, dtype=dtype, **frame)
+        if not boxes:
+            # A rank without boxes: the fields other ranks' boxes have, with no values.
+            for name in (schema if fields is None else fields):
+                if name not in schema:
+                    raise KeyError(f"field {name!r} is not in the hierarchy's boxes")
+                kind, element, width, unit, on = schema[name]
+                values = tack.empty((0,), tack.vec(width, element) if width else element)
+                if on is not None:
+                    target = Values(data, on)
+                else:
+                    target = Constant(data) if kind == "cells" else H1(data)
+                data.fields[name] = Field(target, values, unit)
+            data.ghosts = Ghosts(cells=tack.empty((0,), tack.u8),
+                                 points=tack.empty((0,), tack.u8))
+            return data
+        first = boxes[0]
+        names = list(first.fields) if fields is None else list(fields)
+        for name in names:
+            if any(name not in box.fields for box in boxes):
+                raise KeyError(f"field {name!r} is not in every box")
+            parts = [box.fields[name] for box in boxes]
+            kind = _kind(parts[0])
+            if kind is None:
+                if fields is None:
+                    continue                    # a field a box set does not carry
+                raise NotImplementedError(
+                    f"a box set carries fields with values on cells or points; {name!r} "
+                    f"is in {type(parts[0].space).__name__}")
+            values = [arrays.materialize(f.values) for f in parts]
+            if any(_kind(f) != kind or str(f.unit) != str(parts[0].unit)
+                   or arrays.dtype_of(v) != arrays.dtype_of(values[0])
+                   or arrays.width_of(v) != arrays.width_of(values[0])
+                   for f, v in zip(parts, values)):
+                raise ValueError(f"field {name!r} differs between boxes (its values' "
+                                 "place, element type, width or unit)")
+            space = parts[0].space
+            if isinstance(space, Values):
+                target = Values(data, space.on)
+            else:
+                target = Constant(data) if kind == "cells" else H1(data)
+            data.fields[name] = Field(target, arrays._joined(values), parts[0].unit)
+        data.ghosts = Ghosts(cells=arrays._joined([box.ghosts.cells for box in boxes]),
+                             points=arrays._joined([box.ghosts.points for box in boxes]))
+    return data
+
+
+def over_box_set(data, fields=None):
+    """``data``'s box set if it is an ``AMRDataSet`` (``box_set``), else ``data``."""
+    from tack.dataset.amr import AMRDataSet
+
+    return box_set(data, fields) if isinstance(data, AMRDataSet) else data
