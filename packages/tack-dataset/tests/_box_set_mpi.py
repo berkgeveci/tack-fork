@@ -83,6 +83,13 @@ def main():
                     [cut(b) for b in boxes], ["c"]), (name, d, deal)
                 cells = comm.allreduce(cuts.num_cells)
                 assert cells == cut(alone).num_cells, (name, d, deal, cells)
+            # Projection of the cell field to points: each rank's boxes' own.
+            projected = td.project(amr, "c", td.H1).values.numpy()
+            if boxes:
+                np.testing.assert_array_equal(projected, np.concatenate(
+                    [td.project(b, "c", td.H1(b)).values.numpy() for b in boxes]))
+            else:
+                assert len(projected) == 0
             total = comm.allreduce(mine.num_cells)
             assert total == expected, (d, deal, total, expected)
             if comm.rank == 0:

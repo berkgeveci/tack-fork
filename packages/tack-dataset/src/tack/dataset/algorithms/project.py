@@ -156,7 +156,11 @@ def _onto_cells(data, field, groups, place, out, average):
     cell divided by the cell's measure, or the mean of the field's nodes."""
     source = field.space
     straight = _order(data.geometry.space) <= 1
-    boxes = isinstance(data.geometry.values, (UniformCoordinates, CartesianProduct))
+    # Axis-aligned boxes: an image's or a rectilinear grid's cells, or a box set's
+    # (whose positions say so).
+    values = data.geometry.values
+    boxes = (isinstance(values, (UniformCoordinates, CartesianProduct))
+             or getattr(type(values), "AXIS_ALIGNED", False))
     for group in groups:
         if not group.count:
             continue
@@ -409,7 +413,7 @@ def _one_value_a_cell(space):
 
 
 @on_inputs_device
-def project(data, field, space, *, average="integral"):
+def project(data, field, space, *, average="integral", level=None):
     """``field`` (a ``Field`` or a name) in ``space``, a space of the same topology:
     a new field. Values on points or cells count as order-1 ``H1`` and
     ``Constant``, both as source and as target.
@@ -437,7 +441,26 @@ def project(data, field, space, *, average="integral"):
     into, over its measure (``average="nodes"``: the mean over its distinct
     points). The values must be floating point, scalars or vectors, except from
     order-1 ``H1`` into order-1 ``L2``, which copies them and takes integers too.
+
+    Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``, or
+    one ``level``'s): ``space`` a space of that box set, or a space's class (``H1``,
+    ``Constant``), made on it. Cell values go to points by index, each box's points
+    the mean of its own cells around them, as box by box (a point on a face boxes
+    share takes each box's own mean); ``amr.with_field`` puts the result on the
+    boxes, so ``contour`` can take it.
     """
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        data = data.box_set([field] if isinstance(field, str) else [], level)
+        if isinstance(space, type):
+            space = space(data)
+        elif space.topology is not data.topology:
+            raise ValueError("project of an AMRDataSet takes a space of its box set "
+                             "(td.H1(amr.box_set())) or a space's class (td.H1)")
+        return project(data, field, space, average=average)
+    if level is not None:
+        raise ValueError("level is for an AMRDataSet")
     projected = _projected(data, field, space, average)
     kind = _field(data, field).kind
     if kind is None or projected.kind == kind:

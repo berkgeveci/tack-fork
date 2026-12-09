@@ -61,15 +61,21 @@ kept, w = timed(lambda: td.threshold(amr, "mag_vorticity", 0.5, 1e9, level_field
 print(f"  threshold with level_field: {w[0]:.0f} / {w[1]:.0f} ms (first / warm), levels "
       f"{sorted(set(kept.fields['level'].values.numpy().tolist()))}", flush=True)
 
-# Contour and slice (step 4). The contour needs a point field: the vorticity projected
-# to points box by box (step 3 does it over the box set), put on the hierarchy.
-t = time.perf_counter()
-projected = [td.project(b, "mag_vorticity", td.H1(b)) for b in boxes]
-data = amr.box_set([])
-joined = tack.concat([f.values for f in projected])
-amr = amr.with_field("vorticity", td.Field(td.H1(data), joined))
+# Projection to points (step 3), then contour and slice (step 4).
+vorticity, w = timed(lambda: td.project(amr, "mag_vorticity", td.H1))
+parts, b = timed(lambda: [td.project(box, "mag_vorticity", td.H1(box)) for box in boxes])
+same = np.array_equal(vorticity.values.numpy(), np.concatenate([p.values.numpy() for p in parts]))
+print(f"  project to points: box set {w[0]:.0f} / {w[1]:.0f} ms, box by box {b[0]:.0f} / "
+      f"{b[1]:.0f} ms (first / warm); {'the same' if same else 'DIFFERENT'}", flush=True)
+amr = amr.with_field("vorticity", vorticity)
 boxes = [box for _, box in amr]
-print(f"  projection box by box, untimed below: {time.perf_counter() - t:.1f} s", flush=True)
+data = amr.box_set([])
+t = time.perf_counter()
+chain = td.contour(amr.with_field("v2", td.project(amr, "mag_vorticity", td.H1)), "v2", 0.5,
+                   fields=[])
+tack.sync()
+print(f"  cell data to surface (project, with_field, contour): "
+      f"{1e3 * (time.perf_counter() - t):.0f} ms, {chain.num_cells:,} triangles", flush=True)
 bounds = data.geometry.values
 lo = np.min([b.positions()[0] for b in boxes], axis=0)
 hi = np.max([b.positions()[-1] for b in boxes], axis=0)
