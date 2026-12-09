@@ -714,3 +714,29 @@ def test_the_surface_of_a_hierarchy_is_its_boundary():
         assert whole[corners] == value
     with pytest.raises(ValueError, match="each_box"):
         td.extract_surface(_boxes(amr)[0], each_box=True)
+
+
+def test_a_box_set_keeps_its_joined_fields_while_the_boxes_hold_them():
+    """A box set's joined fields and marks are kept on the hierarchy and taken again
+    while every box holds the same field and values; a box given another field, or
+    other marks, is seen at once."""
+    amr = hierarchy(3)
+    first = amr.box_set(["c"])
+    again = amr.box_set(["c"])
+    assert again.fields["c"].values is first.fields["c"].values
+    assert again.ghosts.cells is first.ghosts.cells
+    box = _boxes(amr)[1]
+    old = box.fields["c"]
+    box.fields["c"] = td.Field(old.space, tack.array(old.values.numpy() * 2), old.unit)
+    changed = amr.box_set(["c"])
+    np.testing.assert_array_equal(
+        changed.fields["c"].values.numpy(),
+        np.concatenate([b.fields["c"].values.numpy() for b in _boxes(amr)]))
+    assert not np.array_equal(changed.fields["c"].values.numpy(),
+                              first.fields["c"].values.numpy())
+    marks = box.ghosts.cells.numpy().copy()
+    marks[0] = 1
+    box.ghosts = type(box.ghosts)(cells=tack.array(marks), points=box.ghosts.points)
+    np.testing.assert_array_equal(
+        amr.box_set(["c"]).ghosts.cells.numpy(),
+        np.concatenate([b.ghosts.cells.numpy() for b in _boxes(amr)]))
