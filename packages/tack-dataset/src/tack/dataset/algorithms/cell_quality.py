@@ -13,6 +13,7 @@ import numpy as np
 import tack
 from tack.dataset import shapes
 from tack.dataset.algorithms._common import _table
+from tack.dataset.algorithms.cell_geometry import axis_box
 from tack.dataset.dataset import Field
 from tack.dataset.spaces import H1, Values
 from tack.runtime.dispatch import get_backend, on_inputs_device
@@ -164,6 +165,84 @@ def _corner_ratio(least, most, big):
     return out
 
 
+@tack.func
+def _reference_cell(cells, c, dim, pcs, directions, norms, inverses, corner, neighbours,
+                    straight, big, conditioning):
+    """Reference cell ``c``'s scaled Jacobian (the worst sample's), condition number
+    and its corners' least and greatest determinants (``_reference_quality``)."""
+    worst = big
+    least = big
+    most = -big
+    conditioned = 1.0
+    normal = tack.vec3(0.0, 0.0, 0.0)
+    if dim == 2:
+        # A surface cell is measured about its normal at its center, Verdict's.
+        middle = cells.geometry_jacobian(c, cells.parametric_center())
+        normal = middle @ tack.vec3(1.0, 0.0, 0.0)
+        normal = _unit(normal.cross(middle @ tack.vec3(0.0, 1.0, 0.0)))
+    for k in range(norms.shape[0]):
+        if straight == 1 and corner[k] == 1:
+            here = cells.corner_position(c, k)
+            a0 = cells.corner_position(c, neighbours[3 * k]) - here
+            a1 = cells.corner_position(c, neighbours[3 * k + 1]) - here
+            a2 = a0
+            if dim == 3:
+                a2 = cells.corner_position(c, neighbours[3 * k + 2]) - here
+        else:
+            j = cells.geometry_jacobian(c, tack.vec3(pcs[3 * k], pcs[3 * k + 1],
+                                                     pcs[3 * k + 2]))
+            a0 = _column(directions, k, 0, j)
+            a1 = _column(directions, k, 1, j)
+            a2 = a0
+            if dim == 3:
+                a2 = _column(directions, k, 2, j)
+        det = 0.0
+        lengths = a0.norm() * a1.norm()
+        if dim == 3:
+            det = a0.dot(a1.cross(a2))
+            lengths = lengths * a2.norm()
+        else:
+            det = a0.cross(a1).dot(normal)
+        scaled = det / lengths * norms[k] if lengths > 0.0 else 0.0
+        worst = min(worst, scaled)
+        if corner[k] == 1:
+            least = min(least, det)
+            most = max(most, det)
+        # The condition number of T = A W^-1, A the corner's edges and W the
+        # ideal cell's: |T| |T^-1| / dim (Frobenius norms), infinite where T
+        # is singular or inverted.
+        w = _matrix(inverses, k)
+        if conditioning == 0:
+            pass
+        elif dim == 3:
+            t = tack.mat3([a0[0], a1[0], a2[0]], [a0[1], a1[1], a2[1]],
+                          [a0[2], a1[2], a2[2]]) @ w
+            d = t.determinant()
+            if d > 0.0:
+                inverse = t.inverse()
+                frob = 0.0
+                frob_inv = 0.0
+                for r in range(3):
+                    for s in range(3):
+                        frob += t[r, s] * t[r, s]
+                        frob_inv += inverse[r, s] * inverse[r, s]
+                conditioned = max(conditioned, tack.sqrt(frob * frob_inv) / 3.0)
+            else:
+                conditioned = big
+        else:
+            # T's columns as vectors (a warped quad's corner is not in the
+            # cell's plane): |T|^2 over twice its area about the normal,
+            # Verdict's.
+            t0 = a0 * w[0, 0] + a1 * w[1, 0]
+            t1 = a0 * w[0, 1] + a1 * w[1, 1]
+            d = t0.cross(t1).dot(normal)
+            if d > 0.0:
+                conditioned = max(conditioned, (t0.dot(t0) + t1.dot(t1)) / (2.0 * d))
+            else:
+                conditioned = big
+    return worst, conditioned, least, most
+
+
 @tack.kernel
 def _reference_quality(cells, dim, pcs, directions, norms, inverses, corner, neighbours,
                        straight, big, conditioning, sj, ratio, cond):
@@ -173,79 +252,43 @@ def _reference_quality(cells, dim, pcs, directions, norms, inverses, corner, nei
     # differences (``neighbours``), what the Jacobian there gives, without it.
     for c in cells:
         e = cells.entity_id(c)
-        worst = big
-        least = big
-        most = -big
-        conditioned = 1.0
-        normal = tack.vec3(0.0, 0.0, 0.0)
-        if dim == 2:
-            # A surface cell is measured about its normal at its center, Verdict's.
-            middle = cells.geometry_jacobian(c, cells.parametric_center())
-            normal = middle @ tack.vec3(1.0, 0.0, 0.0)
-            normal = _unit(normal.cross(middle @ tack.vec3(0.0, 1.0, 0.0)))
-        for k in range(norms.shape[0]):
-            if straight == 1 and corner[k] == 1:
-                here = cells.corner_position(c, k)
-                a0 = cells.corner_position(c, neighbours[3 * k]) - here
-                a1 = cells.corner_position(c, neighbours[3 * k + 1]) - here
-                a2 = a0
-                if dim == 3:
-                    a2 = cells.corner_position(c, neighbours[3 * k + 2]) - here
-            else:
-                j = cells.geometry_jacobian(c, tack.vec3(pcs[3 * k], pcs[3 * k + 1],
-                                                         pcs[3 * k + 2]))
-                a0 = _column(directions, k, 0, j)
-                a1 = _column(directions, k, 1, j)
-                a2 = a0
-                if dim == 3:
-                    a2 = _column(directions, k, 2, j)
-            det = 0.0
-            lengths = a0.norm() * a1.norm()
-            if dim == 3:
-                det = a0.dot(a1.cross(a2))
-                lengths = lengths * a2.norm()
-            else:
-                det = a0.cross(a1).dot(normal)
-            scaled = det / lengths * norms[k] if lengths > 0.0 else 0.0
-            worst = min(worst, scaled)
-            if corner[k] == 1:
-                least = min(least, det)
-                most = max(most, det)
-            # The condition number of T = A W^-1, A the corner's edges and W the
-            # ideal cell's: |T| |T^-1| / dim (Frobenius norms), infinite where T
-            # is singular or inverted.
-            w = _matrix(inverses, k)
-            if conditioning == 0:
-                pass
-            elif dim == 3:
-                t = tack.mat3([a0[0], a1[0], a2[0]], [a0[1], a1[1], a2[1]],
-                              [a0[2], a1[2], a2[2]]) @ w
-                d = t.determinant()
-                if d > 0.0:
-                    inverse = t.inverse()
-                    frob = 0.0
-                    frob_inv = 0.0
-                    for r in range(3):
-                        for s in range(3):
-                            frob += t[r, s] * t[r, s]
-                            frob_inv += inverse[r, s] * inverse[r, s]
-                    conditioned = max(conditioned, tack.sqrt(frob * frob_inv) / 3.0)
-                else:
-                    conditioned = big
-            else:
-                # T's columns as vectors (a warped quad's corner is not in the
-                # cell's plane): |T|^2 over twice its area about the normal,
-                # Verdict's.
-                t0 = a0 * w[0, 0] + a1 * w[1, 0]
-                t1 = a0 * w[0, 1] + a1 * w[1, 1]
-                d = t0.cross(t1).dot(normal)
-                if d > 0.0:
-                    conditioned = max(conditioned, (t0.dot(t0) + t1.dot(t1)) / (2.0 * d))
-                else:
-                    conditioned = big
+        worst, conditioned, least, most = _reference_cell(
+            cells, c, dim, pcs, directions, norms, inverses, corner, neighbours, straight,
+            big, conditioning)
         sj[e] = worst
         cond[e] = conditioned
         ratio[e] = _corner_ratio(least, most, big)
+
+
+@tack.kernel
+def _hexahedron_quality(cells, pcs, directions, norms, inverses, corner, neighbours,
+                        straight, big, conditioning, sj, ratio, cond):
+    # _reference_quality of hexahedra, a box along the axes with positive edges a, b
+    # and d (``axis_box``) measured as one wherever it is held: scaled Jacobian and
+    # Jacobian ratio 1, and the condition number of diag(a, b, d), |T| |T^-1| / 3.
+    for c in cells:
+        e = cells.entity_id(c)
+        low = cells.corner_position(c, 0)
+        a = cells.corner_position(c, 1)[0] - low[0]
+        b = cells.corner_position(c, 3)[1] - low[1]
+        d = cells.corner_position(c, 4)[2] - low[2]
+        if a > 0.0 and b > 0.0 and d > 0.0 and axis_box(cells, c):
+            one = a / a
+            sj[e] = one
+            ratio[e] = one
+            if conditioning == 1:
+                aa = a * a
+                bb = b * b
+                dd = d * d
+                cond[e] = max(one, tack.sqrt((aa + bb + dd) * (one / aa + one / bb
+                                                               + one / dd)) / 3.0)
+        else:
+            worst, conditioned, least, most = _reference_cell(
+                cells, c, 3, pcs, directions, norms, inverses, corner, neighbours,
+                straight, big, conditioning)
+            sj[e] = worst
+            cond[e] = conditioned
+            ratio[e] = _corner_ratio(least, most, big)
 
 
 @tack.func
@@ -621,7 +664,16 @@ def cell_quality(data, measures=None, level=None):
         shape = group.shape
         sj, ratio, cond = out["scaled_jacobian"], out["jacobian_ratio"], out["condition"]
         lo, hi = out["min_edge"], out["max_edge"]
-        if shape in _REFERENCE:
+        if shape is shapes.Hexahedron:
+            # Boxes along the axes measured as boxes, wherever they are held
+            # (AMR-Wind's box set: 2.6 s to 0.05).
+            if jacobian:
+                pcs, directions, norms, inverses, corner, _, neighbours = _tables(shape, dtype)
+                _hexahedron_quality(view, pcs, directions, norms, inverses, corner,
+                                    neighbours, straight, big, conditioning, sj, ratio, cond)
+            if edges:
+                _edges_by_table(view, _tables(shape, dtype)[5], lo, hi)
+        elif shape in _REFERENCE:
             if jacobian:
                 pcs, directions, norms, inverses, corner, _, neighbours = _tables(shape, dtype)
                 _reference_quality(view, shape.DIMENSION, pcs, directions, norms, inverses,
