@@ -318,122 +318,57 @@ class _Groups:
 
 @tack.device_class
 class _LevelBoxes:
-    """A level's boxes on a device, found by the bins of a uniform grid over the
-    level (each bin the boxes that meet it, closed, in index order), with each
-    box's arrays' extent and its place in its group's: what the source kernels
-    look up."""
+    """A level's boxes on a device, a view of the hierarchy's ``BoxTable`` (its
+    boxes, bins and searches, ``_box_table``), with each box's arrays' extent and its
+    place in its group's: what the source kernels look up. Boxes are the level's
+    own ids (``table``'s less ``base``)."""
 
     def __init__(self, amr, groups, extents, level, device):
-        d = amr.dimension
-        boxes, ext = amr._boxes[level], extents[level]
-        lo, hi = amr.level_domain(level)
-        n = len(boxes)
-        size = np.ones(3, np.int64)
-        if n:
-            size[:d] = np.maximum((boxes[:, 1, :d] - boxes[:, 0, :d]).max(axis=0), 1)
-        dims = np.ones(3, np.int64)
-        dims[:d] = (hi[:d] - lo[:d]) // size[:d] + 2
-        first = (boxes[:, 0, :] - lo) // size
-        last = (boxes[:, 1, :] - lo) // size
-        first[:, d:], last[:, d:] = 0, 0
-        last = np.minimum(last, dims - 1)
-        span = (last - first + 1).max(axis=0) if n else np.ones(3, np.int64)
-        bins, ids = [], []
-        for dz in range(int(span[2])):
-            for dy in range(int(span[1])):
-                for dx in range(int(span[0])):
-                    at = first + np.array([dx, dy, dz])
-                    ok = (at <= last).all(axis=1)
-                    bins.append(at[ok, 0] + dims[0] * (at[ok, 1] + dims[1] * at[ok, 2]))
-                    ids.append(np.flatnonzero(ok))
-        bins = np.concatenate(bins) if bins else np.zeros(0, np.int64)
-        ids = np.concatenate(ids) if ids else np.zeros(0, np.int64)
-        order = np.lexsort((ids, bins))
-        offsets = np.concatenate([[0], np.cumsum(np.bincount(bins, minlength=int(np.prod(dims))))])
+        from tack.dataset._box_table import box_table
+
+        table = box_table(amr, device)
+        ext = extents[level]
+        base = int(table.starts[level])
+        n = int(table.starts[level + 1]) - base
+
         def put(a):
             return tack.array(np.ascontiguousarray(a, np.int64).reshape(-1), tack.i64)
 
+        self.table = table
+        self.level = int(level)
+        self.base = base
+        # A box past every box of the level: no box is below it.
+        self.big = int(table.count) + 1
+        self.lo = arrays.View(table.lo, 3 * base, max(3 * n, 1))
+        self.hi = arrays.View(table.hi, 3 * base, max(3 * n, 1))
         with device:
-            self.lo, self.hi = put(boxes[:, 0]), put(boxes[:, 1])
             self.elo, self.ehi = put(ext[:, 0]), put(ext[:, 1])
             self.group = put(groups.group[level])
             self.cbase, self.pbase = put(groups.cell_base[level]), put(groups.point_base[level])
-            self.origin, self.size, self.dims = put(lo), put(size), put(dims)
-            self.offsets, self.ids = put(offsets), put(ids[order])
-        self.d = int(d)
+        self.d = int(amr.dimension)
 
     @tack.func
     def holds(self, j, q0, q1, q2, closed):
         """Whether box ``j`` holds index ``q``: ``[lo, hi)``, or ``[lo, hi]`` closed."""
-        inside = 1
-        for a in range(self.d):
-            q = q0 if a == 0 else (q1 if a == 1 else q2)
-            low = self.lo[3 * j + a]
-            high = self.hi[3 * j + a]
-            if q < low or q > high or (closed == 0 and q == high):
-                inside = 0
-        return inside
+        return self.table.holds(self.base + j, q0, q1, q2, closed)
 
     @tack.func
     def find(self, q0, q1, q2, closed, skip, below):
         """The lowest box below ``below``, other than ``skip``, that holds ``q``, or -1."""
-        found = -1
-        b0 = (q0 - self.origin[0]) // self.size[0]
-        b1 = (q1 - self.origin[1]) // self.size[1] if self.d > 1 else 0
-        b2 = (q2 - self.origin[2]) // self.size[2] if self.d > 2 else 0
-        if (b0 >= 0 and b1 >= 0 and b2 >= 0 and b0 < self.dims[0] and b1 < self.dims[1]
-                and b2 < self.dims[2]):
-            b = b0 + self.dims[0] * (b1 + self.dims[1] * b2)
-            m = self.offsets[b]
-            while m < self.offsets[b + 1] and found < 0:
-                j = self.ids[m]
-                if j != skip and j < below and self.holds(j, q0, q1, q2, closed) == 1:
-                    found = j
-                m += 1
-        return found
+        other = self.base + skip if skip >= 0 else skip
+        found = self.table.find(self.level, q0, q1, q2, closed, other, self.base + below)
+        return found - self.base if found >= 0 else found
 
     @tack.func
     def row_boxes(self, q1, q2, x0, x1, closed, skip, most, found):
         """The boxes other than ``skip`` that hold ``(q1, q2)`` along y and z
         (``[lo, hi)``, or ``[lo, hi]`` closed) and meet ``[x0, x1]`` along x, in
-        ``found`` in increasing order, from the bins the row crosses: their number,
-        or -1 where there are more than ``most`` (at most ``found``'s size)."""
-        count = 0 * q1
-        b1 = (q1 - self.origin[1]) // self.size[1] if self.d > 1 else 0 * q1
-        b2 = (q2 - self.origin[2]) // self.size[2] if self.d > 2 else 0 * q2
-        first = max((x0 - self.origin[0]) // self.size[0], 0)
-        last = min((x1 - self.origin[0]) // self.size[0], self.dims[0] - 1)
-        if b1 >= 0 and b2 >= 0 and b1 < self.dims[1] and b2 < self.dims[2]:
-            for b0 in range(first, last + 1):
-                b = b0 + self.dims[0] * (b1 + self.dims[1] * b2)
-                for m in range(self.offsets[b], self.offsets[b + 1]):
-                    j = self.ids[m]
-                    meets = 1 if j != skip and count >= 0 else 0
-                    if meets == 1 and (self.lo[3 * j] > x1 or self.hi[3 * j] < x0
-                                       or (closed == 0 and self.hi[3 * j] == x0)):
-                        meets = 0
-                    for a in range(1, self.d):
-                        q = q1 if a == 1 else q2
-                        if meets == 1 and (q < self.lo[3 * j + a] or q > self.hi[3 * j + a]
-                                           or (closed == 0 and q == self.hi[3 * j + a])):
-                            meets = 0
-                    at = count
-                    if meets == 1:
-                        # In order, once: a box is in every bin it reaches.
-                        while at > 0 and found[at - 1] > j:
-                            at -= 1
-                        if at > 0 and found[at - 1] == j:
-                            meets = 0
-                    if meets == 1:
-                        if count == most:
-                            count = -1
-                        else:
-                            k = count
-                            while k > at:
-                                found[k] = found[k - 1]
-                                k -= 1
-                            found[at] = j
-                            count += 1
+        ``found`` in increasing order: their number, or -1 where there are more than
+        ``most`` (at most ``found``'s size)."""
+        other = self.base + skip if skip >= 0 else skip
+        count = self.table.row_boxes(self.level, q1, q2, x0, x1, closed, other, most, found)
+        for m in range(count):
+            found[m] = found[m] - self.base
         return count
 
     @tack.func
@@ -453,26 +388,8 @@ class _LevelBoxes:
     @tack.func
     def find_scaled(self, q0, q1, q2, r0, r1, r2):
         """The lowest box that holds ``q / r`` (a finer level's point), closed, or -1."""
-        found = -1
-        b0 = (q0 // r0 - self.origin[0]) // self.size[0]
-        b1 = (q1 // r1 - self.origin[1]) // self.size[1] if self.d > 1 else 0
-        b2 = (q2 // r2 - self.origin[2]) // self.size[2] if self.d > 2 else 0
-        if (b0 >= 0 and b1 >= 0 and b2 >= 0 and b0 < self.dims[0] and b1 < self.dims[1]
-                and b2 < self.dims[2]):
-            b = b0 + self.dims[0] * (b1 + self.dims[1] * b2)
-            m = self.offsets[b]
-            while m < self.offsets[b + 1] and found < 0:
-                j = self.ids[m]
-                inside = 1
-                for a in range(self.d):
-                    q = q0 if a == 0 else (q1 if a == 1 else q2)
-                    r = r0 if a == 0 else (r1 if a == 1 else r2)
-                    if q < self.lo[3 * j + a] * r or q > self.hi[3 * j + a] * r:
-                        inside = 0
-                if inside == 1:
-                    found = j
-                m += 1
-        return found
+        found = self.table.find_scaled(self.level, q0, q1, q2, r0, r1, r2)
+        return found - self.base if found >= 0 else found
 
     @tack.func
     def place(self, j, q0, q1, q2, points):
@@ -611,7 +528,7 @@ def _ghost_cells_of(same, coarse, has_coarse, r0, r1, r2, ids, row_starts, n, ro
     for r in range(rows):
         j, q1, q2, nx, ax, skip = _row_of(same, ids, row_starts, n, r, 0)
         x0 = same.elo[3 * j]
-        big = same.ids.shape[0] + same.lo.shape[0]
+        big = same.big
         found = tack.local_array(tack.i64, _ROW_MOST)
         count = same.row_boxes(q1, q2, x0, x0 + nx - 1, 0, j, most, found)
         e = entry_starts[r]
@@ -634,7 +551,7 @@ def _ghost_cells_of(same, coarse, has_coarse, r0, r1, r2, ids, row_starts, n, ro
                         c1 = q1 // r1
                         c2 = q2 // r2
                         t = coarse.find(c0, c1, c2, 0, -1,
-                                        coarse.ids.shape[0] + coarse.lo.shape[0])
+                                        coarse.big)
                         if t >= 0:
                             group = coarse.group[t]
                             place = coarse.place(t, c0, c1, c2, 0)
@@ -659,7 +576,7 @@ def _ghost_points_of(same, coarse, has_coarse, r0, r1, r2, den, scale, ids, row_
     for r in range(rows):
         j, q1, q2, nx, ax, skip = _row_of(same, ids, row_starts, n, r, 1)
         x0 = same.elo[3 * j]
-        big = same.ids.shape[0] + same.lo.shape[0]
+        big = same.big
         found = tack.local_array(tack.i64, _ROW_MOST)
         count = same.row_boxes(q1, q2, x0, x0 + nx - 1, 1, j, most, found)
         e = entry_starts[r]
@@ -740,7 +657,7 @@ def _coarse_corners(coarse, q0, q1, q2, r0, r1, r2, scale, big, write, at, group
                 k2 = c2 + a2 if coarse.d > 2 else c2
                 if write == 1:
                     # The corner's owner: only the writing pass needs it.
-                    owner = coarse.find(k0, k1, k2, 1, -1, big + coarse.lo.shape[0])
+                    owner = coarse.find(k0, k1, k2, 1, -1, coarse.big)
                     groups[at + count] = coarse.group[owner]
                     places[at + count] = coarse.place(owner, k0, k1, k2, 1)
                     weights[at + count] = w * scale
@@ -760,7 +677,7 @@ def _down_cells_of(coarse, fine, r0, r1, r2, ids, offsets, n, write, starts, cou
         b = _entry(offsets, n, e)
         j = ids[b]
         q0, q1, q2 = _index(coarse, j, e - offsets[b], 0, 1)
-        big = fine.ids.shape[0] + fine.lo.shape[0]
+        big = fine.big
         boxes = tack.local_array(tack.i64, _MOST_FINE)
         found = tack.local_array(tack.i64, _MOST_FINE)
         count = 0
@@ -804,7 +721,7 @@ def _down_points_of(coarse, fine, r0, r1, r2, ids, offsets, n, targets, groups, 
         f0 = q0 * r0
         f1 = q1 * r1 if fine.d > 1 else q1
         f2 = q2 * r2 if fine.d > 2 else q2
-        s = fine.find(f0, f1, f2, 1, -1, fine.ids.shape[0] + fine.lo.shape[0])
+        s = fine.find(f0, f1, f2, 1, -1, fine.big)
         target = -1
         group = -1
         place = 0 * e
