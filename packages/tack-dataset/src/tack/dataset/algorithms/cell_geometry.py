@@ -200,7 +200,7 @@ class CellGeometry(NamedTuple):
 
 
 @on_inputs_device
-def cell_geometry(data):
+def cell_geometry(data, level=None):
     """``CellGeometry(measure, centroid)`` of each cell: fields on cells. A 3D cell's volume, by the
     divergence theorem over its faces -- polyhedral or of a shape -- with faces
     taken as fans from their points' means, so a cell with non-planar faces is
@@ -222,7 +222,15 @@ def cell_geometry(data):
     those weigh. (A curved cell was measured by its corners.)
 
     The fields are kept with the mesh (``mesh_kept``): computed once a mesh, and
-    again when its geometry changes."""
+    again when its geometry changes.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one
+    ``level``'s): every box at once, each box's own, bit for bit; a field result
+    is on the set, which ``amr.with_field`` puts on the boxes.
+    """
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [], level)
     from tack.dataset.algorithms._common import mesh_kept
 
     return mesh_kept(data, "cell_geometry", lambda: _cell_geometry_of(data))

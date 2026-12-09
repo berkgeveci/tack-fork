@@ -21,14 +21,22 @@ def _at_centers(cells, u, out):
 
 
 @on_inputs_device
-def values_at_centers(data, field):
+def values_at_centers(data, field, level=None):
     """``field`` evaluated at each cell's parametric center, through its basis.
 
     On a polyhedron, polygon or polyline, which have no reference element, the
     center is the cell point (see ``cell_centers``) and point data (``H1``)
     takes its value there, the mean of the cell's distinct points' values: the
     value of the cell's interpolant, linear on tetrahedra fanned from that
-    point. Cell data (``Constant``) is its own value."""
+    point. Cell data (``Constant``) is its own value.
+
+    Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``, or one
+    ``level``'s): every box at once, each box's own, bit for bit; a field result
+    is on the set, which ``amr.with_field`` puts on the boxes.
+    """
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [field] if isinstance(field, str) else [], level)
     field = _with_basis(data, _field(data, field))
     out = _like(field.values, data.num_cells)
     if getattr(data.topology, "reference_cells", True):
