@@ -154,7 +154,8 @@ class AMRDataSet:
         counts = [len(self._boxes[level]) for level in range(self.num_levels)]
         return f"AMRDataSet({self.num_levels} levels, boxes {counts})"
 
-    def box_set(self, fields=None, level=None, level_field=False, refined=False):
+    def box_set(self, fields=None, level=None, level_field=False, refined=False,
+                layers=0):
         """This rank's boxes as one ``DataSet`` (``tack.dataset.box_set``): every box's
         cells and points end to end, the fields ``fields`` (all by default) and marks
         joined, refined and hidden cells masked; one ``level``'s boxes alone (with
@@ -165,6 +166,14 @@ class AMRDataSet:
         and ``with_field`` puts a field of it back on the boxes."""
         from tack.dataset.box_set import box_set
 
+        if layers:
+            # Prototype: the box set of ghost_cells(self, layers), made as one dataset.
+            if level is not None or level_field or refined:
+                raise NotImplementedError("a grown box set takes every level, no "
+                                          "level_field or refined")
+            from tack.dataset.algorithms.amr_ghosts import amr_ghost_box_set
+
+            return amr_ghost_box_set(self, int(layers), fields)
         return box_set(self, fields, level, level_field, refined)
 
     def with_field(self, name, field):
