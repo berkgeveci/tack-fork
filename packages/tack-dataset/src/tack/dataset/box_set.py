@@ -421,10 +421,26 @@ def box_set(amr, fields=None, level=None, level_field=False):
         names = list(first.fields) if fields is None else list(fields)
         if level_field:
             names = [n for n in names if n != "level"]      # made below
+        joined = amr.__dict__.setdefault("_box_set_joined", {})
         for name in names:
-            if any(name not in box.fields for box in boxes):
-                raise KeyError(f"field {name!r} is not in every box")
-            parts = [box.fields[name] for box in boxes]
+            try:
+                parts = [box.fields[name] for box in boxes]
+            except KeyError:
+                raise KeyError(f"field {name!r} is not in every box") from None
+            # A field joined before, while every box holds the same field and values:
+            # checking that is a few ms, joining again a few tens (AMR-Wind's boxes).
+            kept = joined.get((level, name))
+            if (kept is not None and len(kept[0]) == len(parts)
+                    and all(a is b for a, b in zip(kept[0], parts))
+                    and all(f.values is v for f, v in zip(parts, kept[1]))):
+                kind, values = kept[2], kept[3]
+                space = parts[0].space
+                if isinstance(space, Values):
+                    target = Values(data, space.on)
+                else:
+                    target = Constant(data) if kind == "cells" else H1(data)
+                data.fields[name] = Field(target, values, parts[0].unit)
+                continue
             kind = _kind(parts[0])
             if kind is None:
                 if fields is None:
@@ -445,8 +461,20 @@ def box_set(amr, fields=None, level=None, level_field=False):
             else:
                 target = Constant(data) if kind == "cells" else H1(data)
             data.fields[name] = Field(target, arrays._joined(values), parts[0].unit)
-        data.ghosts = Ghosts(cells=arrays._joined([box.ghosts.cells for box in boxes]),
-                             points=arrays._joined([box.ghosts.points for box in boxes]))
+            joined[(level, name)] = (tuple(parts), tuple(f.values for f in parts), kind,
+                                     data.fields[name].values)
+        marks = [box.ghosts for box in boxes]
+        kept = joined.get((level, None))
+        if (kept is not None and len(kept[0]) == len(marks)
+                and all(a.cells is b and a.points is c
+                        for a, b, c in zip(marks, kept[0], kept[1]))):
+            data.ghosts = Ghosts(cells=kept[2], points=kept[3])
+        else:
+            data.ghosts = Ghosts(cells=arrays._joined([m.cells for m in marks]),
+                                 points=arrays._joined([m.points for m in marks]))
+            joined[(level, None)] = (tuple(m.cells for m in marks),
+                                     tuple(m.points for m in marks), data.ghosts.cells,
+                                     data.ghosts.points)
         if level_field:
             if "level" in data.fields:
                 raise ValueError("level_field adds a cell field 'level', which the boxes "
@@ -682,6 +710,11 @@ def appended(pieces):
     first = pieces[0]
     shape = int(first.topology.groups()[0].shape.ID)
     per_cell = int(first.topology.groups()[0].shape.NUM_POINTS)
+    if any(len(p.topology.groups()) != 1 or int(p.topology.groups()[0].shape.ID) != shape
+           for p in pieces):
+        # Its connectivity is sized cells times one shape's points: cells of other
+        # shapes (a clip's) would be written past its end.
+        raise ValueError("appended joins datasets of one cell shape")
     num_points = sum(p.num_points for p in pieces)
     num_cells = sum(p.num_cells for p in pieces)
     idt = ids.choose(None, max(num_points, per_cell * num_cells))
