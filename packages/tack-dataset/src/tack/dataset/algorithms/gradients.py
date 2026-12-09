@@ -895,7 +895,7 @@ def _vector_point_gradients(data, field):
 
 
 @on_inputs_device
-def gradients(data, field, at="cells"):
+def gradients(data, field, at="cells", level=None):
     """The gradient of ``field`` -- ``H1``, ``L2`` or ``Constant``, scalar or vector --
     at each cell's parametric center (``at="cells"``) or at the points
     (``at="points"``: each cell's gradient at the point, averaged over the cells
@@ -937,7 +937,33 @@ def gradients(data, field, at="cells"):
     interpolant. Cell data, constant in each cell, has a zero gradient there,
     as on shapes. A polygon's is the same in its plane, over its edges; polylines
     get zero. At the points, the cells' gradients are averaged over the cells
-    around each point."""
+    around each point.
+
+    Of an ``AMRDataSet`` (``field`` by name), at the cells, over its box set
+    (``amr.box_set()``, or one ``level``'s): each box's own, bit for bit, a field
+    on the set that ``amr.with_field`` puts on the boxes. A cell field's gradient is
+    zero in each cell, so a hierarchy's cell data goes to the points first, across
+    box faces: ``amr.with_field(name, project(amr, field, H1))``. At the points a
+    point's cells would be its siblings' too, which is to come."""
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        from tack.dataset.box_set import over_box_set
+
+        if not isinstance(field, str):
+            raise TypeError("gradients of an AMRDataSet take a field by name")
+        if not isinstance(at, str) or at != "cells":
+            raise NotImplementedError(
+                "gradients of an AMRDataSet are at its cells; at the points a point's "
+                "cells are in sibling boxes too")
+        data = over_box_set(data, [field], level)
+        if _on_cells_alone(_field(data, field).space):
+            raise ValueError(
+                f"{field!r} is on the cells, whose gradient is zero in each: project it to "
+                f"the points first, across box faces, with amr.with_field(name, "
+                f"td.project(amr, {field!r}, td.H1))")
+    elif level is not None:
+        raise ValueError("level is for an AMRDataSet")
     field = _with_basis(data, _field(data, field))
     if not getattr(data.topology, "reference_cells", True) and field.gradient is not None:
         raise NotImplementedError("gradients of a field given its gradient on a mesh without "
@@ -978,3 +1004,8 @@ def gradients(data, field, at="cells"):
         if n:
             _place_rows(rows, k, out)
     return Field(space, out, unit)
+
+
+def _on_cells_alone(space):
+    """Whether ``space`` holds one value a cell (``Constant``, or values on cells)."""
+    return isinstance(space, Constant) or (isinstance(space, Values) and space.on == "cells")

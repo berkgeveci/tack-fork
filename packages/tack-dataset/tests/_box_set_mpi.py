@@ -98,6 +98,14 @@ def main():
             for part in comm.allgather(mine_points):
                 every.update(part)
             assert every == by_box(alone), (d, deal)
+            # Gradients at the cells: each rank's boxes' own.
+            grads = td.gradients(amr, "p").values.numpy()
+            mine_boxes = [b for _, b in amr]
+            if mine_boxes:
+                np.testing.assert_array_equal(grads, np.concatenate(
+                    [td.gradients(b, "p").values.numpy() for b in mine_boxes]))
+            else:
+                assert len(grads) == 0
             total = comm.allreduce(mine.num_cells)
             assert total == expected, (d, deal, total, expected)
             if comm.rank == 0:

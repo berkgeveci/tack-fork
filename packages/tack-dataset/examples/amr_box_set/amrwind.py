@@ -74,6 +74,20 @@ grown = td.ghost_cells(amr, 1)
 ghost_parts = [td.project(box, "mag_vorticity", td.H1(box)) for _, box in grown]
 tack.sync()
 print(f"  a ghost layer and its projection: {1e3 * (time.perf_counter() - t):.0f} ms", flush=True)
+# Vorticity from the velocity (step 7): to the points across faces, gradients at the
+# cells, flow quantities; box by box for comparison.
+def vorticity_of(hierarchy):
+    moved = hierarchy.with_field("u", td.project(hierarchy, "velocity", td.H1))
+    moved = moved.with_field("grad_u", td.gradients(moved, "u"))
+    return td.flow_quantities(moved, "grad_u").vorticity
+
+
+omega, w = timed(lambda: vorticity_of(amr))
+_, b = timed(lambda: [td.flow_quantities(box, td.gradients(
+    box, td.project(box, "velocity", td.H1(box)))).vorticity for box in boxes])
+print(f"  vorticity from velocity (project, gradients, flow_quantities): box set "
+      f"{w[0]:.0f} / {w[1]:.0f} ms, box by box {b[0]:.0f} / {b[1]:.0f} ms (first / warm)",
+      flush=True)
 amr = amr.with_field("vorticity", vorticity)
 boxes = [box for _, box in amr]
 data = amr.box_set([])

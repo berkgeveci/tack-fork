@@ -36,11 +36,19 @@ class FlowQuantities(NamedTuple):
 
 
 @on_inputs_device
-def flow_quantities(data, gradient):
+def flow_quantities(data, gradient, level=None):
     """Divergence, vorticity and the Q-criterion from the gradient of a 3-vector field
     (``gradients`` of it: 9 values per entity), in the gradient's space, as VTK's
     vtkGradientFilter and Viskores' Gradient compute them, as ``FlowQuantities``:
-    ``divergence``, ``vorticity`` and ``q_criterion``."""
+    ``divergence``, ``vorticity`` and ``q_criterion``.
+
+    Of an ``AMRDataSet`` (``gradient`` by name, one ``with_field`` put there), over
+    its box set (``amr.box_set()``, or one ``level``'s): each entity's own, so each
+    box's, bit for bit.
+    """
+    from tack.dataset.box_set import over_box_set
+
+    data = over_box_set(data, [gradient] if isinstance(gradient, str) else [], level)
     gradient = _field(data, gradient)
     if width_of(gradient.values) != 9:
         raise TypeError("flow_quantities takes the gradient of a 3-vector field (9 values)")
