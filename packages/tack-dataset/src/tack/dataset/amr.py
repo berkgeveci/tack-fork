@@ -597,6 +597,39 @@ def _kept(given, counts, mask):
     return whole
 
 
+def _box_bins(boxes, lo, hi, d):
+    """Bins of a uniform grid over a level's cell-index box ``[lo, hi)``, each the
+    boxes of ``boxes`` (``(n, 2, 3)``, ``[lo, hi)``) that meet it, closed, in index
+    order: ``(size, dims, offsets, ids)``, a bin's cells along each axis (the
+    largest box's), the bins along each axis, and bin ``b``'s boxes
+    ``ids[offsets[b]:offsets[b + 1]]``. A bin is at least as large as any box, so
+    a box meets at most two bins along an axis, and the bins reach one past the
+    domain, so a closed box's upper corner has a bin."""
+    n = len(boxes)
+    size = np.ones(3, np.int64)
+    if n:
+        size[:d] = np.maximum((boxes[:, 1, :d] - boxes[:, 0, :d]).max(axis=0), 1)
+    dims = np.ones(3, np.int64)
+    dims[:d] = (hi[:d] - lo[:d]) // size[:d] + 2
+    first = (boxes[:, 0, :] - lo) // size
+    last = (boxes[:, 1, :] - lo) // size
+    first[:, d:], last[:, d:] = 0, 0
+    last = np.minimum(last, dims - 1)
+    span = (last - first + 1).max(axis=0) if n else np.ones(3, np.int64)
+    bins, ids = [], []
+    for dz in range(int(span[2])):
+        for dy in range(int(span[1])):
+            for dx in range(int(span[0])):
+                at = first + np.array([dx, dy, dz])
+                ok = (at <= last).all(axis=1)
+                bins.append(at[ok, 0] + dims[0] * (at[ok, 1] + dims[1] * at[ok, 2]))
+                ids.append(np.flatnonzero(ok))
+    bins = np.concatenate(bins) if bins else np.zeros(0, np.int64)
+    ids = np.concatenate(ids) if ids else np.zeros(0, np.int64)
+    order = np.lexsort((ids, bins))
+    offsets = np.concatenate([[0], np.cumsum(np.bincount(bins, minlength=int(np.prod(dims))))])
+    return size, dims, offsets, ids[order]
+
 def _box_device(piece):
     """A box's device: its marks' where it has them, as every box of a hierarchy
     does, else its topology's (a box's parts are on one device, checked when it

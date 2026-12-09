@@ -444,21 +444,41 @@ def project(data, field, space, *, average="integral", level=None):
 
     Of an ``AMRDataSet`` (``field`` by name), over its box set (``amr.box_set()``, or
     one ``level``'s): ``space`` a space of that box set, or a space's class (``H1``,
-    ``Constant``), made on it. Cell values go to points by index, each box's points
-    the mean of its own cells around them, as box by box (a point on a face boxes
-    share takes each box's own mean); ``amr.with_field`` puts the result on the
-    boxes, so ``contour`` can take it.
+    ``Constant``), made on it. Cell values go to points across box faces within
+    each level (``_amr_faces``): a point's cells are found in its level, in its own
+    box or a sibling (on another rank through a halo), so boxes sharing a point give
+    it one value, a ghost layer's projection's where every cell around it is in its
+    level; at a coarse-fine face only the level's own cells count. Point values go
+    to cells by their corners' mean, each box's own. ``amr.with_field`` puts the
+    result on the boxes, so ``contour`` can take it.
     """
     from tack.dataset.amr import AMRDataSet
 
     if isinstance(data, AMRDataSet):
-        data = data.box_set([field] if isinstance(field, str) else [], level)
+        amr = data
+        names = [field] if isinstance(field, str) else []
+        data = amr.box_set(names, level)
         if isinstance(space, type):
             space = space(data)
         elif space.topology is not data.topology:
             within = "amr.box_set()" if level is None else f"amr.box_set(level={level})"
             raise ValueError(f"project of an AMRDataSet takes a space of its box set "
                              f"(td.H1({within})) or a space's class (td.H1)")
+        source = _field(data, field)
+        to_points = (isinstance(space, H1) and space.order == 1) or (
+            isinstance(space, Values) and space.on == "points")
+        if to_points and _on_cells(source.space):
+            # Across box faces within each level (_amr_faces, the plan's D7): a point
+            # shared by sibling boxes takes one value, so a contour has no seams there.
+            from tack.dataset.algorithms._amr_faces import face_means
+
+            whole = amr.box_set(names) if level is not None else data
+            values = face_means(amr, whole, _field(whole, field).values)
+            if level is not None and data.num_points:
+                first = next(k for k, (lv, _) in enumerate(amr) if lv == level)
+                start = int(whole.topology.point_start.numpy()[first])
+                values = values[start:start + data.num_points]
+            return Field(space, values, source.unit)
         return project(data, field, space, average=average)
     if level is not None:
         raise ValueError("level is for an AMRDataSet")
@@ -549,3 +569,8 @@ def _projected(data, field, space, average):
             kernel(data.domain_view("cells", group), field.view(group), target.view(group),
                    space.offsets, out)
     return Field(space, out, field.unit)
+
+
+def _on_cells(space):
+    """Whether ``space`` holds one value a cell (``Constant``, or values on cells)."""
+    return isinstance(space, Constant) or (isinstance(space, Values) and space.on == "cells")

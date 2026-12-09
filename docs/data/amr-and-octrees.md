@@ -171,10 +171,17 @@ amr = amr.with_field("vorticity_p", td.project(amr, "mag_vorticity", td.H1))
 surface = td.contour(amr, "vorticity_p", 0.5)
 ```
 
-A point on a face that boxes share takes each box's own mean, as box by box
-gives it, so neighbouring boxes can disagree there and a contour shows hairline
-seams along box faces; reading the neighbouring box's cells across the face
-(the plan's D7) is to come.
+A point's cells are found in its level, across box faces: a cell outside the
+point's own box is read in the sibling box of the same level that holds it,
+found by the level's bins of boxes, so boxes that share a point give it one
+value and a contour has no seams along box faces. Where every cell around a
+point lies in its level, the value is what a ghost layer (`ghost_cells(amr, 1)`)
+and a projection of each grown box give, bit for bit, without copying the
+siblings' cells. At a coarse-fine face only the level's own cells count, the
+mean of those there; the surfaces of two levels do not meet there (crack-free
+contours across levels are a separate plan). Over MPI ranks, a sibling on
+another rank is read through a halo one cell deep, received in one exchange a
+call, and the result is one process's.
 
 `contour` and `slice` stack each group of same-shaped boxes into one
 structured grid, the layers of cells between boxes hidden, so flying edges runs

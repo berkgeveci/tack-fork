@@ -322,34 +322,78 @@ def test_stacked_fields_are_views_but_the_cut_one():
                 copy.fields[name].values.numpy())
 
 
+def _ghost_layer_points(amr, name):
+    """Each box's points' values from ``ghost_cells(amr, 1)``'s grown boxes, each
+    projected to its points (a point's cells there: its own box's and the siblings'
+    copied around it), and whether each point's cells around it all lie in boxes of
+    its level: per box, ``(values, complete)``."""
+    grown = td.ghost_cells(amr, 1)
+    out = []
+    d = amr.dimension
+    for level in range(amr.num_levels):
+        boxes = amr.boxes(level)
+        for k, ((_, box), gbox) in enumerate(zip(
+                [(lv, b) for lv, b in amr if lv == level], list(grown.levels[level]))):
+            lo, hi = boxes[k]
+            elo = grown._extents[level][k][0]
+            shift = lo - elo
+            values = td.project(gbox, name, td.H1(gbox)).values.numpy()
+            gdims = list(gbox.topology.point_dims) + [1] * (3 - d)
+            dims = list(box.topology.point_dims) + [1] * (3 - d)
+            ii, jj, kk = np.meshgrid(*(np.arange(n) for n in dims), indexing="ij")
+            ii, jj, kk = (a.transpose(2, 1, 0).reshape(-1) for a in (ii, jj, kk))
+            at = (ii + shift[0]) + gdims[0] * ((jj + shift[1]) + gdims[1] * (kk + shift[2]))
+            complete = np.ones(len(at), bool)
+            for n, (i, j, kz) in enumerate(zip(ii, jj, kk)):
+                for corner in np.ndindex(*([2] * d)):
+                    q = np.array([i, j, kz][:d]) + lo[:d] - 1 + np.array(corner)
+                    inside = np.all((boxes[:, 0, :d] <= q) & (q < boxes[:, 1, :d]), axis=1)
+                    if not inside.any():
+                        complete[n] = False
+            out.append((values[at], complete))
+    return out
+
+
 @pytest.mark.parametrize("d", [2, 3])
-def test_project_of_a_hierarchy_is_each_boxs(d):
-    """``project`` of a hierarchy's cell field to points (by index: each point the mean
-    of its box's cells around it) and of a point field to cells, over the box set,
-    gives each box's own projection, end to end, bit for bit; a space's class or a
-    space of the box set both name the target."""
+def test_project_of_a_hierarchy_reads_across_box_faces(d):
+    """``project`` of a hierarchy's cell field to points reads each point's cells in
+    its level, across box faces: where every cell around a point is in its level, the
+    point is a ghost layer's projection's, bit for bit (the cells summed in the same
+    order); a point several boxes share takes one value in all of them (no seams);
+    point values to cells stay each box's own, bit for bit. A space's class or a space
+    of the box set names the target."""
     amr = hierarchy(d)
     boxes = _boxes(amr)
     to_points = td.project(amr, "c", td.H1)
-    np.testing.assert_array_equal(
-        to_points.values.numpy(),
-        np.concatenate([td.project(b, "c", td.H1(b)).values.numpy() for b in boxes]))
     data = amr.box_set(["c"])
     np.testing.assert_array_equal(td.project(amr, "c", td.H1(data)).values.numpy(),
                                   to_points.values.numpy())
+    ours = to_points.values.numpy()
+    starts = np.cumsum([0] + [b.num_points for b in boxes])
+    seen, complete_points = {}, 0
+    for k, (box, (theirs, complete)) in enumerate(zip(boxes, _ghost_layer_points(amr, "c"))):
+        mine = ours[starts[k]:starts[k + 1]]
+        np.testing.assert_array_equal(mine[complete], theirs[complete])
+        complete_points += int(complete.sum())
+        level = next(lv for lv, b in amr if b is box)
+        for x, v in zip(map(tuple, box.positions().tolist()), mine.tolist()):
+            assert seen.setdefault((level, x), v) == v, (level, x)        # one value
+    assert complete_points > 0
     to_cells = td.project(amr, "p", td.Constant)
     np.testing.assert_array_equal(
         to_cells.values.numpy(),
         np.concatenate([td.project(b, "p", td.Constant(b)).values.numpy() for b in boxes]))
     with pytest.raises(ValueError, match="space of its box set"):
         td.project(amr, "c", td.H1(boxes[0]))
-    # One level: its boxes' own projections, both ways; a space of another box set is
-    # refused, naming the level's.
+    # One level: to points, that level's points of the whole; to cells, its boxes'
+    # own; a space of another box set is refused, naming the level's.
     for level in range(amr.num_levels):
-        mine = [b for lv, b in amr if lv == level]
+        first = next(k for k, (lv, _) in enumerate(amr) if lv == level)
+        count = sum(b.num_points for lv, b in amr if lv == level)
         np.testing.assert_array_equal(
             td.project(amr, "c", td.H1, level=level).values.numpy(),
-            np.concatenate([td.project(b, "c", td.H1(b)).values.numpy() for b in mine]))
+            ours[starts[first]:starts[first] + count])
+        mine = [b for lv, b in amr if lv == level]
         np.testing.assert_array_equal(
             td.project(amr, "p", td.Constant, level=level).values.numpy(),
             np.concatenate([td.project(b, "p", td.Constant(b)).values.numpy()
@@ -359,14 +403,12 @@ def test_project_of_a_hierarchy_is_each_boxs(d):
 
 
 def test_contour_of_a_hierarchys_cell_field():
-    """A cell field contoured through its projection: project, with_field, contour, the
-    cells each box makes from its own projection."""
+    """A cell field contoured through its projection (project, with_field, contour):
+    each box's contour of its share of the projected field, which the boxes now agree
+    on where they meet."""
     amr = hierarchy(3)
     moved = amr.with_field("cp", td.project(amr, "c", td.H1))
     whole = td.contour(moved, "cp", 1.6)
-    parts = []
-    for b in _boxes(amr):
-        b.fields["cp"] = td.project(b, "c", td.H1(b))
-        parts.append(td.contour(b, "cp", 1.6))
+    parts = [td.contour(b, "cp", 1.6) for _, b in moved]
     assert whole.num_cells > 0
     assert _cells_by_corners(whole) == _appended_cells(parts)

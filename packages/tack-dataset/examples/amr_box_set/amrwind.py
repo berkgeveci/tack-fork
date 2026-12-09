@@ -61,12 +61,19 @@ kept, w = timed(lambda: td.threshold(amr, "mag_vorticity", 0.5, 1e9, level_field
 print(f"  threshold with level_field: {w[0]:.0f} / {w[1]:.0f} ms (first / warm), levels "
       f"{sorted(set(kept.fields['level'].values.numpy().tolist()))}", flush=True)
 
-# Projection to points (step 3), then contour and slice (step 4).
+# Projection to points across box faces (steps 3 and 7), then contour and slice (step 4).
 vorticity, w = timed(lambda: td.project(amr, "mag_vorticity", td.H1))
 parts, b = timed(lambda: [td.project(box, "mag_vorticity", td.H1(box)) for box in boxes])
-same = np.array_equal(vorticity.values.numpy(), np.concatenate([p.values.numpy() for p in parts]))
-print(f"  project to points: box set {w[0]:.0f} / {w[1]:.0f} ms, box by box {b[0]:.0f} / "
-      f"{b[1]:.0f} ms (first / warm); {'the same' if same else 'DIFFERENT'}", flush=True)
+seams = int((vorticity.values.numpy()
+             != np.concatenate([p.values.numpy() for p in parts])).sum())
+print(f"  project to points across faces: {w[0]:.0f} / {w[1]:.0f} ms; box by box {b[0]:.0f} / "
+      f"{b[1]:.0f} ms (first / warm), differing at {seams:,} of {len(vorticity.values):,} "
+      f"points (the seams box by box leaves)", flush=True)
+t = time.perf_counter()
+grown = td.ghost_cells(amr, 1)
+ghost_parts = [td.project(box, "mag_vorticity", td.H1(box)) for _, box in grown]
+tack.sync()
+print(f"  a ghost layer and its projection: {1e3 * (time.perf_counter() - t):.0f} ms", flush=True)
 amr = amr.with_field("vorticity", vorticity)
 boxes = [box for _, box in amr]
 data = amr.box_set([])
