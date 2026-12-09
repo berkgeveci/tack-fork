@@ -334,3 +334,21 @@ def test_gradients_at_a_turned_grids_points_go_through_the_corners(backend, monk
     ours, theirs, by_index = _both_ways(grid, "p", monkeypatch)
     assert not by_index
     assert np.array_equal(ours.view(np.uint8), theirs.view(np.uint8))
+
+
+@pytest.mark.parametrize("make", ["image", "unstructured"])
+def test_a_vectors_cell_gradients_are_its_components_bit_for_bit(make):
+    """A 3-vector field's gradient at the cells, its three components in one pass,
+    is each component's gradient as a scalar field's, row by row, bit for bit."""
+    data = td.uniform_grid((5, 4, 3), origin=(0.1, -0.3, 0.7), spacing=(0.3, 0.7, 1.1))
+    if make == "unstructured":
+        data = td.tetrahedralize(data)
+    x = data.positions()
+    u = np.stack([np.sin(x[:, 0]) * x[:, 1], x[:, 2] ** 2 - x[:, 0], np.cos(x[:, 1] * x[:, 2])],
+                 axis=1).astype(np.float32)
+    data.fields["u"] = td.Field(td.H1(data), tack.array(u, tack.vec3()))
+    whole = td.gradients(data, "u").values.numpy()
+    for k in range(3):
+        data.fields[f"u{k}"] = td.Field(td.H1(data), tack.array(np.ascontiguousarray(u[:, k])))
+        np.testing.assert_array_equal(whole[:, 3 * k:3 * k + 3],
+                                      td.gradients(data, f"u{k}").values.numpy())
