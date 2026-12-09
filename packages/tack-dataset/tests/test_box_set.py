@@ -118,15 +118,15 @@ def test_filters_not_on_the_list_refuse_a_hierarchy_by_name():
     the box loop and the filters that do take one; one outside ``on_inputs_device``
     says so too, through the attribute it reached for."""
     amr = hierarchy(3)
-    with pytest.raises(TypeError, match=r"contour\(\) does not take an AMRDataSet.*box_set"):
-        td.contour(amr, "p", 1.0)
-    with pytest.raises(TypeError, match=r"slice\(\) does not take an AMRDataSet"):
-        td.slice(amr, (1, 1, 1), (0, 0, 1))
+    with pytest.raises(TypeError, match=r"clip\(\) does not take an AMRDataSet.*box_set"):
+        td.clip(amr, "p", 1.0)
+    with pytest.raises(TypeError, match=r"gradients\(\) does not take an AMRDataSet"):
+        td.gradients(amr, "p")
     with pytest.raises(AttributeError, match=r"does not take an AMRDataSet.*\.fields"):
         _ = amr.fields
     assert not hasattr(amr, "topology")
     # The box set itself is a dataset: any filter runs over it.
-    assert td.contour(amr.box_set(), "p", 1.0).num_cells > 0
+    assert td.clip(amr.box_set(), "p", 1.0).num_cells > 0
     assert isinstance(amr, AMRDataSet)
 
 
@@ -244,3 +244,59 @@ def test_a_level_with_its_refined_cells(d):
     np.testing.assert_array_equal(amr.box_set().ghosts.cells.numpy(), before)
     with pytest.raises(ValueError, match="one level"):
         amr.box_set(refined=True)
+
+
+def _cells_by_corners(data, fields=()):
+    """Each cell as its corners' positions (sorted), with the values of ``fields`` on
+    it, as a sorted list of tuples: a dataset's cells up to the order of its cells and
+    points."""
+    if not data.num_cells:
+        return []
+    x = data.positions()
+    offsets = np.asarray(data.topology.offsets.numpy(), np.int64)
+    rows = np.asarray(data.topology.connectivity.numpy(), np.int64)
+    values = [data.fields[n].values.numpy().reshape(data.num_cells, -1) for n in fields]
+    out = []
+    for c in range(data.num_cells):
+        corners = tuple(sorted(map(tuple, x[rows[offsets[c]:offsets[c + 1]]].tolist())))
+        out.append((corners, *[tuple(v[c].tolist()) for v in values]))
+    return sorted(out)
+
+
+def _appended_cells(parts, fields=()):
+    return sorted(c for p in parts if p.num_cells for c in _cells_by_corners(p, fields))
+
+
+@pytest.mark.parametrize("d", [2, 3])
+@pytest.mark.parametrize("value", [0.9, 1.6])
+def test_contour_of_a_hierarchy_is_each_boxs_contour(d, value):
+    """``contour`` of a hierarchy, by flying edges over its groups stacked, makes the
+    cells each box makes (triangles in 3D, lines in 2D), exactly, refined cells left
+    out, carrying the boxes' cell field to each cell as box by box carries it."""
+    amr = hierarchy(d)
+    whole = td.contour(amr, "p", value, fields=["c"])
+    parts = [td.contour(b, "p", value, fields=["c"]) for b in _boxes(amr)]
+    assert whole.num_cells == sum(p.num_cells for p in parts) > 0
+    assert _cells_by_corners(whole, ["c"]) == _appended_cells(parts, ["c"])
+    # Its cells are the box set's general path's too, which extracts the cells first.
+    general = td.contour(amr.box_set(), amr.box_set().fields["p"], value)
+    assert general.num_cells == whole.num_cells
+
+
+def test_slice_of_a_hierarchy_is_each_boxs_slice():
+    """``slice_plane`` of a hierarchy makes each box's triangles exactly, the boxes the
+    plane cannot cut left out, with each triangle's level on request; a plane past
+    every box makes nothing."""
+    amr = hierarchy(3)
+    origin, normal = (2.1, 1.7, 1.3), (0.2, 0.3, 1.0)
+    whole = td.slice_plane(amr, origin, normal, fields=["c"], level_field=True)
+    parts = [td.slice_plane(b, origin, normal, fields=["c"]) for b in _boxes(amr)]
+    assert whole.num_cells == sum(p.num_cells for p in parts) > 0
+    assert _cells_by_corners(whole, ["c"]) == _appended_cells(parts, ["c"])
+    levels = {lv for lv, b in amr for _ in range(1)
+              if td.slice_plane(b, origin, normal).num_cells}
+    assert set(np.unique(whole.fields["level"].values.numpy())) == levels
+    assert td.slice_plane(amr, (100.0, 0.0, 0.0), (1.0, 0.0, 0.0)).num_cells == 0
+    one = td.slice_plane(amr, origin, normal, level=1)
+    assert one.num_cells == sum(td.slice_plane(b, origin, normal).num_cells
+                                for lv, b in amr if lv == 1)

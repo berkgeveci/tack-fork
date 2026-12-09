@@ -70,6 +70,19 @@ def main():
                                               td.magnitude(before, "v").values.numpy())
             levels = next(iter(td.threshold(amr, "c", 1.0, 3.5, level_field=True)))
             assert levels.fields["level"].values.numpy().shape == (mine.num_cells,)
+            # Contour and slice: each rank's cut is its own boxes' cuts, the ranks' cells
+            # together one process's.
+            for name, cut in (("contour", lambda x: td.contour(x, "p", 1.6, fields=["c"])),
+                              ("slice", lambda x: td.slice_plane(x, (2.1, 1.7, 1.3),
+                                                                 (0.2, 0.3, 1.0),
+                                                                 fields=["c"]))):
+                if name == "slice" and d == 2:
+                    continue
+                cuts = next(iter(cut(amr)))
+                assert case._cells_by_corners(cuts, ["c"]) == case._appended_cells(
+                    [cut(b) for b in boxes], ["c"]), (name, d, deal)
+                cells = comm.allreduce(cuts.num_cells)
+                assert cells == cut(alone).num_cells, (name, d, deal, cells)
             total = comm.allreduce(mine.num_cells)
             assert total == expected, (d, deal, total, expected)
             if comm.rank == 0:

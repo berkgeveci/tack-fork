@@ -16,7 +16,7 @@ __all__ = ['slice', 'slice_plane']
 
 @on_inputs_device
 def slice(data, function, merge_points=True, fields=None, value=0.0, subdivision=None,
-          tolerance=None, exact=True):
+          tolerance=None, exact=True, level=None, level_field=False):
     """Where ``function`` (``tack.dataset.implicit``) is ``value`` (zero by default):
     a contour of its values on the geometry, carrying fields as ``contour``
     does (``merge_points`` and ``fields`` are ``contour``'s). ``value`` may be
@@ -35,8 +35,34 @@ def slice(data, function, merge_points=True, fields=None, value=0.0, subdivision
     distance still computed where read. Hidden and refined cells are left out in
     place. The triangles, points and values are the general path's, up to their
     order. (``exact`` does not keep a plane from the cutter: it matters only when
-    cells are subdivided, and the cutter's cells are linear.)"""
+    cells are subdivided, and the cutter's cells are linear.)
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``): each group of
+    same-shaped boxes stacked into one structured grid, the boxes a ``Plane`` cannot
+    cut left out; one dataset (over MPI ranks, a ``PartitionedDataSet`` of one a
+    rank), each box's cut as box by box gives it. ``level`` takes one level's boxes;
+    ``level_field`` gives each triangle its level, a cell field ``level``."""
     from tack.dataset.algorithms import _flying_edges
+    from tack.dataset.algorithms.contour import _of_hierarchy
+    from tack.dataset.amr import AMRDataSet
+    from tack.dataset.box_set import BoxSetTopology
+
+    if isinstance(data, AMRDataSet):
+        return _of_hierarchy(
+            lambda d, fields: slice(d, function, merge_points, fields, value, subdivision,
+                                    tolerance, exact),
+            data, None, (), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
+    if (isinstance(data.topology, BoxSetTopology) and subdivision is None
+            and tolerance is None):
+        # A box set: each group stacked into one structured grid, so the plane cutter
+        # runs on it, a plane's uncut boxes left out (box_set.by_groups).
+        from tack.dataset.box_set import by_groups, plane_boxes
+
+        keep = plane_boxes(data, function, value) if isinstance(function, Plane) else None
+        return by_groups(slice, data, function, merge_points=merge_points, fields=fields,
+                         value=value, exact=exact, keep=keep, stack=fields)
 
     if (merge_points and subdivision is None and tolerance is None
             and _flying_edges.cuts(data, function)):
@@ -58,7 +84,7 @@ def slice(data, function, merge_points=True, fields=None, value=0.0, subdivision
 
 @on_inputs_device
 def slice_plane(data, origin, normal, merge_points=True, fields=None, value=0.0,
-                subdivision=None, tolerance=None, exact=True):
+                subdivision=None, tolerance=None, exact=True, level=None, level_field=False):
     """The cut of the 3D cells by the plane through ``origin`` with ``normal`` (any
     length), as triangles: ``contour`` at zero of each position's signed distance
     to the plane along ``normal``. The distance is computed in the geometry's own
@@ -66,7 +92,19 @@ def slice_plane(data, origin, normal, merge_points=True, fields=None, value=0.0,
     the cells' own. ``value``, a signed distance along the unit normal, or a
     sequence of them, gives parallel planes, all in one pass. ``slice`` with a
     ``Plane``; ``merge_points``, ``fields``, ``subdivision``, ``tolerance`` (a
-    distance) and ``exact`` are ``contour``'s."""
+    distance) and ``exact`` are ``contour``'s. Of an ``AMRDataSet``, as ``slice`` of
+    one (``level``, ``level_field``)."""
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        from tack.dataset.algorithms.contour import _of_hierarchy
+
+        return _of_hierarchy(
+            lambda d, fields: slice_plane(d, origin, normal, merge_points, fields, value,
+                                          subdivision, tolerance, exact),
+            data, None, (), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
     origin = _length(data, origin, "slice_plane's origin")
     value = _length(data, value, "slice_plane's distance")
     if tolerance is not None:
