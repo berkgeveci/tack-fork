@@ -72,13 +72,15 @@ def steps_of(data, groups):
     from tack.dataset.box_set import BoxSetTopology
     from tack.dataset.topology import StructuredTopology
 
-    if not groups or any(g.shape is not shapes.Hexahedron for g, _ in groups):
-        return None
     topology = data.topology
-    if (isinstance(topology, StructuredTopology) and len(topology.point_dims) == 3
+    d = getattr(topology, "dimension", None)
+    shape = shapes.Hexahedron if d == 3 else shapes.Quad
+    if not groups or d not in (2, 3) or any(g.shape is not shape for g, _ in groups):
+        return None
+    if (isinstance(topology, StructuredTopology) and len(topology.point_dims) == d
             and hasattr(topology, "point_grids")):
         return _FlatPositions(data.geometry.values)
-    if isinstance(topology, BoxSetTopology) and topology.dimension == 3:
+    if isinstance(topology, BoxSetTopology):
         positions = data.geometry.values
         if hasattr(positions, "get_box_ijk"):
             return _BoxPositions(positions)
@@ -239,6 +241,19 @@ def _structured_emit(cells, kept_case, kept_record, invert, data, edges, remap, 
 
 
 @tack.kernel
+def _plane_counts(cells, values, value, invert, data, cases, remap, counts, kept_case,
+                  kept_record, marks, hidden):
+    # _structured_counts of quads (a 2D grid's, a 2D box set's): their cut cells
+    # written with the others, a cell's (i, j) not listed.
+    for c in cells:
+        e = cells.entity_id(c)
+        case, at = _case(cells, c, e, values, value, invert, cases, remap, marks, hidden)
+        kept_case[e] = tack.u8(case)
+        kept_record[e] = at
+        counts[e] = _counts_of(cells, case, at, invert, data)
+
+
+@tack.kernel
 def _cut_bins(cells, cut, base, count, counts, keys):
     # Each listed cut cell's kind of work: the cells it makes (up to 7), and 8 more
     # where it makes a centroid point.
@@ -345,13 +360,20 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
     kept_record = tack.empty((n,), tack.i32)
     # On a GPU the cut cells are written by a launch of their own (_cut_emit).
     split = int(get_backend().supports_workgroups if _SPLIT is None else _SPLIT)
+    # Quads: their cut cells with the others, everywhere (a 2D clip is a small one).
+    plane = data.topology.dimension == 2
+    split = 0 if plane else split
     cut = tack.empty((n if split else 1,), tack.i32)
     cut_count = tack.zeros((len(groups),), tack.i32)
     bases = np.concatenate([[0], np.cumsum([g.count for g, _ in groups])]).astype(np.int64)
     for k, (group, (table, cases, _, remap, _, _)) in enumerate(groups):
-        _structured_counts(group.view(), values, float(value), invert, table, cases, remap,
-                           counts, kept_case, kept_record, marks, hidden, split, cut,
-                           int(bases[k]) if split else 0, cut_count, k)
+        if plane:
+            _plane_counts(group.view(), values, float(value), invert, table, cases, remap,
+                          counts, kept_case, kept_record, marks, hidden)
+        else:
+            _structured_counts(group.view(), values, float(value), invert, table, cases,
+                               remap, counts, kept_case, kept_record, marks, hidden, split,
+                               cut, int(bases[k]) if split else 0, cut_count, k)
     cuts = cut_count.numpy() if split else None
     orders = {}
     if split and _BIN:

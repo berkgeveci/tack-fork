@@ -109,3 +109,53 @@ def test_a_box_sets_clip_is_the_general_paths(d):
         assert ours.num_cells > 0
         _same(ours, theirs)
     _same(*_both(data, "p", 1.6, inside=True))
+
+
+def _plane(kind):
+    if kind == "image":
+        data = td.uniform_grid((11, 8), origin=(0.1, -0.2), spacing=(0.5, 0.75))
+    else:
+        image = td.uniform_grid((9, 7), spacing=(0.5, 0.5))
+        x = image.positions()
+        x = x + 0.07 * np.sin(3.0 * x[:, [1, 0, 2]])
+        x[:, 2] = 0.0
+        data = td.DataSet(td.StructuredTopology((9, 7)), tack.array(
+            x.astype(np.float32), tack.vec3()))
+    x = data.positions().astype(np.float64)
+    data.fields["s"] = td.Field(td.H1(data), tack.array(
+        (np.sin(2 * x[:, 0]) + x[:, 1] * x[:, 0]).astype(np.float32)))
+    data.fields["c"] = td.Field(td.Constant(data), tack.array(
+        np.arange(data.num_cells, dtype=np.float32)))
+    return data
+
+
+@pytest.mark.parametrize("kind", ["image", "curvilinear"])
+@pytest.mark.parametrize("inside", [False, True])
+def test_a_2d_grids_clip_is_the_general_paths(kind, inside, monkeypatch):
+    """Quads take the structured path too (a point's slots itself, +x, +y), their cut
+    cells written with the others on every backend: the general path's output, with
+    hidden cells and values at the value among them."""
+    structured = importlib.import_module("tack.dataset.algorithms._clip_structured")
+    taken = []
+    original = structured.clip_structured
+    monkeypatch.setattr(structured, "clip_structured",
+                        lambda *a, **k: taken.append(1) or original(*a, **k))
+    data = _plane(kind)
+    s = data.fields["s"].values.numpy().copy()
+    value = float(np.median(s))
+    s[::5] = value
+    data.fields["s"] = td.Field(td.H1(data), tack.array(s))
+    marks = np.zeros(data.num_cells, np.uint8)
+    marks[::7] = td.Ghosts.HIDDENCELL
+    data.ghosts = td.Ghosts(cells=tack.array(marks, tack.u8))
+    ours, theirs = _both(data, "s", value, inside=inside)
+    assert taken and ours.num_cells > 0
+    _same(ours, theirs)
+
+
+def test_a_2d_box_sets_clip_is_the_general_paths():
+    data = hierarchy(2).box_set(["p", "c"])
+    for value in (0.9, 1.6, 2.5):
+        ours, theirs = _both(data, "p", value, fields=["c"])
+        assert ours.num_cells > 0
+        _same(ours, theirs)
