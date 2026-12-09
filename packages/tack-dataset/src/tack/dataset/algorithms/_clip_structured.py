@@ -32,6 +32,8 @@ __all__ = ["clip_structured", "steps_of"]
 # Whether cut cells are written by a launch of their own: on GPUs (None), or always
 # or never (a test takes the GPUs' way on the CPU).
 _SPLIT = None
+# Whether the cut cells are written in order of their kind of work (_cut_bins).
+_BIN = True
 
 # A hexahedron's corner k at offset (_VX[k], _VY[k], _VZ[k]) from its first.
 _VX = tack.constant((0, 1, 1, 0, 0, 1, 1, 0), tack.i32)
@@ -39,63 +41,47 @@ _VY = tack.constant((0, 0, 1, 1, 0, 0, 1, 1), tack.i32)
 
 
 @tack.device_class
-class _GridSteps:
-    """A structured grid's steps between neighbouring points along x, y and z."""
+class _FlatPositions:
+    """A structured grid's positions, by point id."""
 
-    def __init__(self, nx, ny):
-        self.nx = int(nx)
-        self.nxy = int(nx) * int(ny)
+    def __init__(self, positions):
+        self.positions = positions
 
     @tack.func
-    def step(self, p, a):
-        out = p - p + 1
-        if a == 1:
-            out = p - p + self.nx
-        elif a == 2:
-            out = p - p + self.nxy
-        return out
+    def at(self, g, i, j, k, p):
+        return self.positions[p]
 
 
 @tack.device_class
-class _BoxSteps:
-    """A box set's steps along x, y and z at point ``p``: its box's, the box found
-    as the box set's positions find it (``_BoxSetPoints.get``)."""
+class _BoxPositions:
+    """A box set's positions by box and (i, j, k), as ``_BoxSetPoints.get`` gives them
+    once it has found the box."""
 
     def __init__(self, positions):
-        self.starts = positions.starts
-        self.first = positions.first
-        self.dims = positions.dims
+        self.positions = positions
 
     @tack.func
-    def step(self, p, a):
-        b = self.first[p >> 9]
-        while self.starts[b + 1] <= p:
-            b += 1
-        out = p - p + 1
-        if a == 1:
-            out = p - p + self.dims[3 * b]
-        elif a == 2:
-            out = p - p + self.dims[3 * b] * self.dims[3 * b + 1]
-        return out
+    def at(self, g, i, j, k, p):
+        return self.positions.get_box_ijk(g, [i, j, k])
 
 
 def steps_of(data, groups):
-    """The steps between ``data``'s neighbouring points where every cell is a
+    """How ``_slot_points`` reads ``data``'s positions where every cell is a
     hexahedron of a structured grid or of a box set's boxes; else None."""
     from tack.dataset import shapes
-    from tack.dataset.box_set import _BUCKET_SHIFT, BoxSetTopology
+    from tack.dataset.box_set import BoxSetTopology
     from tack.dataset.topology import StructuredTopology
 
     if not groups or any(g.shape is not shapes.Hexahedron for g, _ in groups):
         return None
     topology = data.topology
-    if isinstance(topology, StructuredTopology) and len(topology.point_dims) == 3:
-        nx, ny, _ = topology.point_dims
-        return _GridSteps(nx, ny)
+    if (isinstance(topology, StructuredTopology) and len(topology.point_dims) == 3
+            and hasattr(topology, "point_grids")):
+        return _FlatPositions(data.geometry.values)
     if isinstance(topology, BoxSetTopology) and topology.dimension == 3:
         positions = data.geometry.values
-        if int(_BUCKET_SHIFT) == 9 and hasattr(positions, "first"):
-            return _BoxSteps(positions)
+        if hasattr(positions, "get_box_ijk"):
+            return _BoxPositions(positions)
     return None
 
 
@@ -253,14 +239,28 @@ def _structured_emit(cells, kept_case, kept_record, invert, data, edges, remap, 
 
 
 @tack.kernel
-def _cut_emit(cells, cut, base, count, kept_case, kept_record, invert, data, edges, remap,
-              whole_type, whole_order, batch, batch_starts, local, types, offsets,
-              connectivity, sources, centroid_offsets, centroid_cells, members, flags, ncent):
-    # The group's cut cells alone (``cut[base:base + count]``, each by its index in
-    # the group's iteration space), so a GPU's SIMD groups run their table walks
-    # together rather than beside cells kept whole or dropped.
+def _cut_bins(cells, cut, base, count, counts, keys):
+    # Each listed cut cell's kind of work: the cells it makes (up to 7), and 8 more
+    # where it makes a centroid point.
     for t in range(count):
         q = tack.i64(cut[base + t])
+        c = [q % cells.cx, (q // cells.cx) % cells.cy, q // (cells.cx * cells.cy)]
+        made = counts[cells.entity_id(c)]
+        keys[t] = min(tack.i32(made[0]), 7) + (8 if made[3] > 0 else 0)
+
+
+@tack.kernel
+def _cut_emit(cells, cut, base, count, order, ordered, kept_case, kept_record, invert, data,
+              edges, remap, whole_type, whole_order, batch, batch_starts, local, types,
+              offsets, connectivity, sources, centroid_offsets, centroid_cells, members, flags,
+              ncent):
+    # The group's cut cells alone (``cut[base:base + count]``, each by its index in
+    # the group's iteration space; with ``ordered``, in ``order``, by their kind of
+    # work), so a GPU's SIMD groups run their table walks together rather than
+    # beside cells kept whole or dropped, or of other lengths.
+    for t in range(count):
+        u = tack.i64(order[t]) if ordered == 1 else t
+        q = tack.i64(cut[base + u])
         c = [q % cells.cx, (q // cells.cx) % cells.cy, q // (cells.cx * cells.cy)]
         e = cells.entity_id(c)
         _emit_structured_cell(cells, c, e, batch_starts[e // batch] + local[e], kept_case,
@@ -295,23 +295,36 @@ def _decode(entries, flags, starts, ncent):
 
 
 @tack.kernel
-def _slot_points(flags, starts, steps, positions, values, value, ends, weights):
-    # Each used slot's point: an input point itself, or a crossing interpolated from
-    # its end first by position, as the general path's _resolve_points does.
-    for p in range(starts.shape[0] - 1):
-        r = starts[p]
-        if flags[4 * p] == 1:
-            ends[r] = [p, p]
+def _slot_points(grid, where, flags, starts, values, value, ends, weights):
+    # Each used slot's point, over a group of same-shaped boxes' points (a box's
+    # strides known, no search): an input point itself, or a crossing interpolated
+    # from its end first by position, as the general path's _resolve_points does.
+    for p in grid:
+        g = grid.grids[p[2] // grid.nz]
+        k = p[2] % grid.nz
+        i = p[0]
+        j = p[1]
+        a = grid.point_start[g] + i + grid.nx * (j + grid.ny * k)
+        r = starts[a]
+        if flags[4 * a] == 1:
+            ends[r] = [a, a]
             weights[r] = 0.0
             r += 1
         for axis in range(3):
-            if flags[4 * p + 1 + axis] == 1:
-                a = p
-                b = p + steps.step(p, axis)
-                if not _first_end(positions[a], positions[b], a, b):
-                    a, b = b, a
-                ends[r] = [a, b]
-                weights[r] = _crossing(value, values[a], values[b])
+            if flags[4 * a + 1 + axis] == 1:
+                di = 1 if axis == 0 else 0
+                dj = 1 if axis == 1 else 0
+                dk = 1 if axis == 2 else 0
+                b = a + di + grid.nx * (dj + grid.ny * dk)
+                xa = where.at(g, i, j, k, a)
+                xb = where.at(g, i + di, j + dj, k + dk, b)
+                lo = a
+                hi = b
+                if not _first_end(xa, xb, a, b):
+                    lo = b
+                    hi = a
+                ends[r] = [lo, hi]
+                weights[r] = _crossing(value, values[lo], values[hi])
                 r += 1
 
 
@@ -339,6 +352,17 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
         _structured_counts(group.view(), values, float(value), invert, table, cases, remap,
                            counts, kept_case, kept_record, marks, hidden, split, cut,
                            int(bases[k]) if split else 0, cut_count, k)
+    cuts = cut_count.numpy() if split else None
+    orders = {}
+    if split and _BIN:
+        # Each group's cut cells by their kind of work (_cut_bins, a stable sort).
+        from tack.algorithms import argsort
+
+        for k, (group, _) in enumerate(groups):
+            if cuts[k]:
+                keys = tack.empty((int(cuts[k]),), tack.i32)
+                _cut_bins(group.view(), cut, int(bases[k]), int(cuts[k]), counts, keys)
+                orders[k] = argsort(keys)
     local = tack.empty((n,), tack.vec(general._KINDS, tack.u16))
     general._batch_offsets(counts, local, batch_totals, n, batch)
     del counts
@@ -367,14 +391,15 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
     members = tack.empty((n_members,), odt)
     num_points = data.num_points
     flags = tack.zeros((4 * num_points,), tack.u8)
-    cuts = cut_count.numpy() if split else None
+    unordered = tack.zeros((1,), tack.i32)
     for k, (group, (table, cases, edges, remap, whole_type, whole_order)) in enumerate(groups):
         _structured_emit(group.view(), kept_case, kept_record, invert, table, edges, remap,
                          whole_type, whole_order, batch, batch_starts, local, types, offsets,
                          connectivity, sources, centroid_offsets, centroid_cells, members,
                          flags, n_centroids, split)
         if split and cuts[k]:
-            _cut_emit(group.view(), cut, int(bases[k]), int(cuts[k]), kept_case,
+            _cut_emit(group.view(), cut, int(bases[k]), int(cuts[k]),
+                      orders.get(k, unordered), int(k in orders), kept_case,
                       kept_record, invert, table, edges, remap, whole_type, whole_order,
                       batch, batch_starts, local, types, offsets, connectivity, sources,
                       centroid_offsets, centroid_cells, members, flags, n_centroids)
@@ -394,8 +419,11 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
     ends = tack.empty((count,), tack.vec(2, idt))
     weights = tack.empty((count,), precision)
     if count:
-        _slot_points(flags, starts, steps, data.geometry.values, values, float(value), ends,
-                     weights)
+        from tack.dataset.algorithms.project import _GridPoints
+
+        for grid in data.topology.point_grids():
+            _slot_points(_GridPoints(*grid), steps, flags, starts, values, float(value), ends,
+                         weights)
     del flags, starts
     if n_conn:
         general._centroid_entries(connectivity, count)
