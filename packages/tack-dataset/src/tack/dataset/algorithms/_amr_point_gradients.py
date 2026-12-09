@@ -27,7 +27,7 @@ box faces across them (``_FacePoints``)."""
 import tack
 from tack import arrays
 from tack.dataset.algorithms._amr_faces import _FacePoints, face_tables, halo_of, level_grids
-from tack.dataset.algorithms.gradients import _HEXAHEDRON_NEXT, _HEXAHEDRON_SIGN, _edges_frame
+from tack.dataset.algorithms.gradients import _HEXAHEDRON_NEXT, _HEXAHEDRON_SIGN
 
 __all__ = ["point_gradients"]
 
@@ -35,6 +35,10 @@ __all__ = ["point_gradients"]
 _VX = tack.constant((0, 1, 1, 0, 0, 1, 1, 0), tack.i32)
 _VY = tack.constant((0, 0, 1, 1, 0, 0, 1, 1), tack.i32)
 _VZ = tack.constant((0, 0, 0, 0, 1, 1, 1, 1), tack.i32)
+# Corner c's three neighbours (_HEXAHEDRON_NEXT's, along x, y and z in turn) among a
+# point's seven: itself (0), then along x, y and z, forward and back (1 to 6).
+_SLOT = tack.constant((1, 3, 5, 2, 3, 5, 2, 4, 5, 1, 4, 5, 1, 3, 6, 2, 3, 6, 2, 4, 6, 1, 4, 6),
+                      tack.i32)
 
 
 @tack.func
@@ -65,12 +69,14 @@ class _Scalar:
         sa = tack.f32(_HEXAHEDRON_SIGN[3 * corner])
         sb = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 1])
         sd = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 2])
-        ea = (xa - x) * sa
-        eb = (xb - x) * sb
-        ed = (xd - x) * sd
-        pg = tack.vec3((va - v) * sa, (vb - v) * sb, (vd - v) * sd)
-        bc, ca, ab, det, scaled = _edges_frame(ea, eb, ed)
-        return (pg[0] * bc + pg[1] * ca + pg[2] * ab) / det
+        # The edges lie along x, y and z (``_frame``).
+        ax = (xa[0] - x[0]) * sa
+        by = (xb[1] - x[1]) * sb
+        dz = (xd[2] - x[2]) * sd
+        bcx = by * dz
+        det = ax * bcx
+        return tack.vec3((va - v) * sa * bcx / det, (vb - v) * sb * (dz * ax) / det,
+                         (vd - v) * sd * (ax * by) / det)
 
 
 @tack.device_class
@@ -92,17 +98,20 @@ class _Rows:
         sa = tack.f32(_HEXAHEDRON_SIGN[3 * corner])
         sb = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 1])
         sd = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 2])
-        ea = (xa - x) * sa
-        eb = (xb - x) * sb
-        ed = (xd - x) * sd
+        # The edges lie along x, y and z (``_frame``).
+        ax = (xa[0] - x[0]) * sa
+        by = (xb[1] - x[1]) * sb
+        dz = (xd[2] - x[2]) * sd
+        bcx = by * dz
+        cay = dz * ax
+        abz = ax * by
+        det = ax * bcx
         da = (va - v) * sa
         db = (vb - v) * sb
         dd = (vd - v) * sd
-        bc, ca, ab, det, scaled = _edges_frame(ea, eb, ed)
-        g0 = (da[0] * bc + db[0] * ca + dd[0] * ab) / det
-        g1 = (da[1] * bc + db[1] * ca + dd[1] * ab) / det
-        g2 = (da[2] * bc + db[2] * ca + dd[2] * ab) / det
-        return [g0[0], g0[1], g0[2], g1[0], g1[1], g1[2], g2[0], g2[1], g2[2]]
+        return [da[0] * bcx / det, db[0] * cay / det, dd[0] * abz / det,
+                da[1] * bcx / det, db[1] * cay / det, dd[1] * abz / det,
+                da[2] * bcx / det, db[2] * cay / det, dd[2] * abz / det]
 
 
 @tack.func
@@ -146,15 +155,144 @@ def _point_gradient(kind, cells, values, halo, g, p0, p1, p2, cx, cy, cz, across
     return total / n
 
 
+@tack.func
+def _seven(cells, g, q0, q1, q2):
+    """Box ``g``'s point ``q`` (level indices) and its six neighbours along the axes:
+    their positions' x, y and z, each a 7-vector in ``_SLOT``'s order, as the box's
+    positions give them."""
+    c = cells.position(g, q0, q1, q2)
+    xp = cells.position(g, q0 + 1, q1, q2)
+    xm = cells.position(g, q0 - 1, q1, q2)
+    yp = cells.position(g, q0, q1 + 1, q2)
+    ym = cells.position(g, q0, q1 - 1, q2)
+    zp = cells.position(g, q0, q1, q2 + 1)
+    zm = cells.position(g, q0, q1, q2 - 1)
+    return ([c[0], xp[0], xm[0], yp[0], ym[0], zp[0], zm[0]],
+            [c[1], xp[1], xm[1], yp[1], ym[1], zp[1], zm[1]],
+            [c[2], xp[2], xm[2], yp[2], ym[2], zp[2], zm[2]])
+
+
+@tack.func
+def _seven_rows(cells, values, g, q0, q1, q2):
+    """``_seven_values`` of a 3-vector field: each component a 7-vector."""
+    c = cells.point_value(values, values, g, q0, q1, q2)
+    xp = cells.point_value(values, values, g, q0 + 1, q1, q2)
+    xm = cells.point_value(values, values, g, q0 - 1, q1, q2)
+    yp = cells.point_value(values, values, g, q0, q1 + 1, q2)
+    ym = cells.point_value(values, values, g, q0, q1 - 1, q2)
+    zp = cells.point_value(values, values, g, q0, q1, q2 + 1)
+    zm = cells.point_value(values, values, g, q0, q1, q2 - 1)
+    return ([c[0], xp[0], xm[0], yp[0], ym[0], zp[0], zm[0]],
+            [c[1], xp[1], xm[1], yp[1], ym[1], zp[1], zm[1]],
+            [c[2], xp[2], xm[2], yp[2], ym[2], zp[2], zm[2]])
+
+
+@tack.func
+def _seven_values(cells, values, g, q0, q1, q2):
+    """Box ``g``'s values at point ``q`` and its six neighbours, in ``_SLOT``'s order."""
+    return [cells.point_value(values, values, g, q0, q1, q2),
+            cells.point_value(values, values, g, q0 + 1, q1, q2),
+            cells.point_value(values, values, g, q0 - 1, q1, q2),
+            cells.point_value(values, values, g, q0, q1 + 1, q2),
+            cells.point_value(values, values, g, q0, q1 - 1, q2),
+            cells.point_value(values, values, g, q0, q1, q2 + 1),
+            cells.point_value(values, values, g, q0, q1, q2 - 1)]
+
+
+@tack.func
+def _frame(px, py, pz, corner):
+    """Corner ``corner``'s frame (``_edges_frame``'s) on an axis-aligned box, from a
+    point's seven positions: its edges (``_hexahedron_corner``'s) lie along x, y and
+    z in turn, so of the cross products ``eb x ed``, ``ed x ea`` and ``ea x eb`` only
+    the x, y and z components are not zero, and the determinant is ``ea``'s x times
+    the first. The same products as the general frame's, whose other terms are
+    zeros; so the same gradient, but for the sign of a zero."""
+    sa = tack.f32(_HEXAHEDRON_SIGN[3 * corner])
+    sb = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 1])
+    sd = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 2])
+    ax = (px[_SLOT[3 * corner]] - px[0]) * sa
+    by = (py[_SLOT[3 * corner + 1]] - py[0]) * sb
+    dz = (pz[_SLOT[3 * corner + 2]] - pz[0]) * sd
+    bcx = by * dz
+    return bcx, dz * ax, ax * by, ax * bcx
+
+
 @tack.kernel
-def _box_gradients(kind, grid, cells, global_of, values, halo, out):
-    # Every point: its own box's cells.
+def _interior_scalar_gradients(grid, cells, global_of, values, out):
+    # The points inside boxes (every cell around them their box's): the mean of the
+    # eight cells' gradients at the point, from the point's seven values and
+    # positions read once, the same arithmetic as _Scalar.cell, so the same bits.
     for p in grid:
         b = grid.grids[p[2] // grid.nz]
         k = p[2] % grid.nz
-        out[grid.point_start[b] + p[0] + grid.nx * (p[1] + grid.ny * k)] = _point_gradient(
-            kind, cells, values, halo, global_of[b], p[0], p[1], k, grid.cx, grid.cy,
-            grid.cz, 0)
+        if (p[0] > 0 and p[0] < grid.nx - 1 and p[1] > 0 and p[1] < grid.ny - 1 and k > 0
+                and k < grid.nz - 1):
+            g = global_of[b]
+            q0 = cells.table.lo[3 * g] + p[0]
+            q1 = cells.table.lo[3 * g + 1] + p[1]
+            q2 = cells.table.lo[3 * g + 2] + k
+            px, py, pz = _seven(cells, g, q0, q1, q2)
+            u = _seven_values(cells, values, g, q0, q1, q2)
+            total = tack.vec3(0.0, 0.0, 0.0)
+            for dk in range(2):
+                for dj in range(2):
+                    for di in range(2):
+                        corner = 4 * (1 - dk) + 2 * (1 - dj) + ((1 - di) ^ (1 - dj))
+                        bcx, cay, abz, det = _frame(px, py, pz, corner)
+                        sa = tack.f32(_HEXAHEDRON_SIGN[3 * corner])
+                        sb = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 1])
+                        sd = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 2])
+                        gradient = tack.vec3(
+                            (u[_SLOT[3 * corner]] - u[0]) * sa * bcx / det,
+                            (u[_SLOT[3 * corner + 1]] - u[0]) * sb * cay / det,
+                            (u[_SLOT[3 * corner + 2]] - u[0]) * sd * abz / det)
+                        if dk == 0 and dj == 0 and di == 0:
+                            total = gradient
+                        else:
+                            total += gradient
+            out[grid.point_start[b] + p[0] + grid.nx * (p[1] + grid.ny * k)] = total / 8
+
+
+@tack.kernel
+def _interior_row_gradients(grid, cells, global_of, values, out):
+    # As _interior_scalar_gradients, for a 3-vector field (_Rows.cell's arithmetic).
+    for p in grid:
+        b = grid.grids[p[2] // grid.nz]
+        k = p[2] % grid.nz
+        if (p[0] > 0 and p[0] < grid.nx - 1 and p[1] > 0 and p[1] < grid.ny - 1 and k > 0
+                and k < grid.nz - 1):
+            g = global_of[b]
+            q0 = cells.table.lo[3 * g] + p[0]
+            q1 = cells.table.lo[3 * g + 1] + p[1]
+            q2 = cells.table.lo[3 * g + 2] + k
+            px, py, pz = _seven(cells, g, q0, q1, q2)
+            ux, uy, uz = _seven_rows(cells, values, g, q0, q1, q2)
+            total = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for dk in range(2):
+                for dj in range(2):
+                    for di in range(2):
+                        corner = 4 * (1 - dk) + 2 * (1 - dj) + ((1 - di) ^ (1 - dj))
+                        bcx, cay, abz, det = _frame(px, py, pz, corner)
+                        sa = tack.f32(_HEXAHEDRON_SIGN[3 * corner])
+                        sb = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 1])
+                        sd = tack.f32(_HEXAHEDRON_SIGN[3 * corner + 2])
+                        a = _SLOT[3 * corner]
+                        bb = _SLOT[3 * corner + 1]
+                        d = _SLOT[3 * corner + 2]
+                        da = tack.vec3((ux[a] - ux[0]) * sa, (uy[a] - uy[0]) * sa,
+                                       (uz[a] - uz[0]) * sa)
+                        db = tack.vec3((ux[bb] - ux[0]) * sb, (uy[bb] - uy[0]) * sb,
+                                       (uz[bb] - uz[0]) * sb)
+                        dd = tack.vec3((ux[d] - ux[0]) * sd, (uy[d] - uy[0]) * sd,
+                                       (uz[d] - uz[0]) * sd)
+                        gradient = [da[0] * bcx / det, db[0] * cay / det, dd[0] * abz / det,
+                                    da[1] * bcx / det, db[1] * cay / det, dd[1] * abz / det,
+                                    da[2] * bcx / det, db[2] * cay / det, dd[2] * abz / det]
+                        if dk == 0 and dj == 0 and di == 0:
+                            total = gradient
+                        else:
+                            total += gradient
+            out[grid.point_start[b] + p[0] + grid.nx * (p[1] + grid.ny * k)] = total / 8
 
 
 @tack.kernel
@@ -193,8 +331,9 @@ def _of(amr, data, tables, kind, values, width, level):
         if count:
             for grid in grids:
                 points = _GridPoints(*grid)
-                _box_gradients(kind, points, tables.cells, tables.global_of, values, halo,
-                               out)
+                interior = (_interior_row_gradients if width == 9
+                            else _interior_scalar_gradients)
+                interior(points, tables.cells, tables.global_of, values, out)
                 faces = _FacePoints(points)
                 if faces.total:
                     _face_gradients(kind, faces, tables.cells, tables.global_of, values,
