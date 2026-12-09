@@ -20,7 +20,7 @@ def _centers(cells, out):
 
 
 @on_inputs_device
-def cell_centers(data):
+def cell_centers(data, level=None):
     """Each cell's center, where the geometry maps its parametric center: a field on cells.
     That is ``values_at_centers(data, data.geometry)``, and not the centroid on a
     cell that is not affine; ``cell_geometry(data).centroid`` is the centroid, on
@@ -31,11 +31,12 @@ def cell_centers(data):
     its faces from. That is not the centroid either, unless the points are
     spread evenly.
 
-    Of an ``AMRDataSet``, over its box set (``amr.box_set()``): every box's cells at
-    once, a field on the set's cells."""
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one ``level``'s):
+    every box's cells at once, a field on the set's cells, which
+    ``amr.with_field(name, field)`` puts on the boxes."""
     from tack.dataset.box_set import over_box_set
 
-    data = over_box_set(data, [])
+    data = over_box_set(data, [], level)
     out = _vectors(data.num_cells, data.dtype)
     if getattr(data.topology, "reference_cells", True):
         for_each(_centers, data, "cells", out)

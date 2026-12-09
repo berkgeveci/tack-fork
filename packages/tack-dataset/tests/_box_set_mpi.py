@@ -63,6 +63,13 @@ def main():
                     [td.magnitude(b, "v").values.numpy() for b in boxes]))
             else:
                 assert len(centers) == 0 and len(lengths) == 0
+            # Back onto each rank's boxes, and each kept cell's level.
+            moved = amr.with_field("speed", td.magnitude(amr, "v"))
+            for (_, box), (_, before) in zip(moved, amr):
+                np.testing.assert_array_equal(box.fields["speed"].values.numpy(),
+                                              td.magnitude(before, "v").values.numpy())
+            levels = next(iter(td.threshold(amr, "c", 1.0, 3.5, level_field=True)))
+            assert levels.fields["level"].values.numpy().shape == (mine.num_cells,)
             total = comm.allreduce(mine.num_cells)
             assert total == expected, (d, deal, total, expected)
             if comm.rank == 0:

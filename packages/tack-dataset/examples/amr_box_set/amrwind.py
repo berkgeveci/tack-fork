@@ -52,3 +52,11 @@ for name, (f, size) in cases.items():
                                        np.concatenate([p.values.numpy() for p in parts]))
     print(f"  {name}: box set {w[0]:.0f} / {w[1]:.0f} ms, box by box {b[0]:.0f} / {b[1]:.0f} ms "
           f"(first / warm); {'the same' if same else 'DIFFERENT'}", flush=True)
+
+speed = td.magnitude(amr, "velocity")
+t = time.perf_counter()
+moved = amr.with_field("speed", speed)
+print(f"  with_field on {len(boxes):,} boxes: {1e3 * (time.perf_counter() - t):.0f} ms", flush=True)
+kept, w = timed(lambda: td.threshold(amr, "mag_vorticity", 0.5, 1e9, level_field=True))
+print(f"  threshold with level_field: {w[0]:.0f} / {w[1]:.0f} ms (first / warm), levels "
+      f"{sorted(set(kept.fields['level'].values.numpy().tolist()))}", flush=True)

@@ -153,6 +153,24 @@ filter refuses a hierarchy, by its name: run it on `amr.box_set()`, on each box
 183M cells over 15,598 boxes, on the CPU, a threshold takes 0.43 s over the box
 set against 13.6 s box by box, and on Metal 0.85 s against 86 s.
 
+A filter that makes a field over the box set gives that field, as it does on
+any dataset; `amr.with_field(name, field)` puts it on the boxes, each box's
+share a view of the field's one array, nothing copied:
+
+```python
+amr = amr.with_field("speed", td.magnitude(amr, "velocity"))
+```
+
+A filter that makes new geometry gives one dataset, with no box structure.
+`level_field=True` gives each of its cells the level it came from, as a cell
+field `level`, and `level=k` takes one level's boxes alone (its refined cells
+still left out):
+
+```python
+surface = td.threshold(amr, "density", 0.5, 2.0, level_field=True)
+finest = td.threshold(amr, "density", 0.5, 2.0, level=amr.num_levels - 1)
+```
+
 Over MPI ranks, a rank's box set holds its own boxes; `threshold` gives a
 `PartitionedDataSet` of one dataset a rank.
 

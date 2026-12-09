@@ -157,8 +157,9 @@ class _BoxSetPoints(_Implicit):
     Point ``p``'s box comes from a table of each bucket of ``2**shift`` points'
     first box (``first``), then as many steps as boxes start in the bucket after it:
     one at most, since a bucket has no more points than the smallest box
-    (``_bucket_shift``), unless the boxes have fewer than 16. (A binary search of its 15,598 boxes for every corner made
-    ``cell_quality`` 2.6 times slower.) The position is then the box's ``origin +
+    (``_bucket_shift``), unless the boxes have fewer than 16. (A binary search of
+    AMR-Wind's 15,598 boxes for every corner made ``cell_quality`` 2.6 times
+    slower.) The position is then the box's ``origin +
     (i, j, k) * spacing``, as the box's own ``UniformCoordinates`` gives it. A cell's
     corners need no search: ``get_box_ijk`` reads (i, j, k) of a box it is told."""
 
@@ -190,6 +191,37 @@ class _BoxSetPoints(_Implicit):
         j = (local // nx) % ny
         k = local // (nx * ny)
         return self.get_box_ijk(b, [i, j, k])
+
+
+@tack.device_class
+class _BoxValues(_Implicit):
+    """One value a box, read at each of its cells (or points): entity ``e``'s box by a
+    table of buckets of ``2**shift`` entities (``_buckets``), as ``_BoxSetPoints``
+    finds a point's. Each box's level, as a cell field, without a value stored a
+    cell."""
+
+    def __init__(self, starts, values, first, shift, dtype):
+        self.starts = starts
+        self.values = values
+        self.first = first
+        self.shift = shift
+        _metadata(self, int(starts.numpy()[-1]), None, dtype)
+
+    @tack.func
+    def get(self, e):
+        b = self.first[e >> self.shift]
+        while self.starts[b + 1] <= e:
+            b += 1
+        return self.values[b]
+
+
+def _buckets(starts, shift):
+    """Each bucket of ``2**shift`` entities' first box, for entities numbered by
+    ``starts`` (each box's first, then the total); ``shift`` from ``_bucket_shift``."""
+    count = (int(starts[-1]) >> shift) + 1
+    first = np.searchsorted(starts, np.arange(count, dtype=np.int64) << shift,
+                            side="right") - 1
+    return np.maximum(first, 0).astype(np.int64)
 
 
 class BoxSetTopology(_Topology):
@@ -292,15 +324,20 @@ def _schema(box):
     return out
 
 
-def _parts(amr):
+def _parts(amr, level=None):
     """``(topology, positions, frame, element type, device, fields)`` of ``amr``'s box
-    set, made once and kept on it: collective, every rank checking its boxes are images
-    on one device, and saying what its fields are, for a rank without boxes."""
+    set (of one ``level``, or all), made once and kept on it: collective, every rank
+    checking its boxes are images on one device, and saying what its fields are, for a
+    rank without boxes."""
     from tack.dataset.amr import _box_device
 
-    if "_box_set_parts" in amr.__dict__:
-        return amr._box_set_parts
-    boxes = [box for _, box in amr]
+    kept = amr.__dict__.setdefault("_box_set_parts", {})
+    if level in kept:
+        return kept[level]
+    if level is not None and not 0 <= level < amr.num_levels:
+        raise ValueError(f"the hierarchy has levels 0 to {amr.num_levels - 1}, not {level}")
+    placed = [(lv, box) for lv, box in amr if level is None or lv == level]
+    boxes = [box for _, box in placed]
     found = _image_rows(boxes, amr.dimension) if boxes else (np.zeros((0, 9)),
                                                              np.zeros((0, 3), np.int64))
     devices = {_box_device(box) for box in boxes}
@@ -328,33 +365,37 @@ def _parts(amr):
         points = np.prod(np.where(live, cells + 1, 1), axis=1)
         starts = np.concatenate([[0], np.cumsum(points)]).astype(np.int64)
         shift = _bucket_shift(starts)
-        buckets = (int(starts[-1]) >> shift) + 1
-        first = np.searchsorted(starts, np.arange(buckets, dtype=np.int64) << shift,
-                                side="right") - 1
+        first = _buckets(starts, shift)
+        topology.box_levels = np.asarray([lv for lv, _ in placed], np.int64)
         positions = _BoxSetPoints(
             tack.array(starts, tack.i64),
             tack.array(rows[:, 0:3].reshape(-1).astype(dtype.numpy_dtype), dtype),
             tack.array(rows[:, 3:6].reshape(-1).astype(dtype.numpy_dtype), dtype),
             tack.array(rows[:, 6:9].reshape(-1).astype(np.int64), tack.i64),
-            tack.array(np.maximum(first, 0).astype(np.int64), tack.i64), shift, dtype)
-    amr._box_set_parts = (topology, positions, frame, dtype, device, schema)
-    return amr._box_set_parts
+            tack.array(first, tack.i64), shift, dtype)
+    kept[level] = (topology, positions, frame, dtype, device, schema)
+    return kept[level]
 
 
-def box_set(amr, fields=None):
+def box_set(amr, fields=None, level=None, level_field=False):
     """``amr``'s boxes on this rank as one ``DataSet`` over a ``BoxSetTopology``: the
     cell and point fields ``fields`` (all by default), each box's values end to end,
     and the boxes' marks, refined and hidden cells masked as in each box. Positions are
     implicit, each box's from its image. A field must be alike in every box: values on
     cells (``Constant``) or points (``H1`` of order 1, or ``Values``), of one element
-    type, width and unit. Collective over the hierarchy's ranks the first time, when
-    the set's topology is made and kept on the hierarchy."""
+    type, width and unit.
+
+    ``level`` takes one level's boxes alone (a coarse level's refined cells still
+    masked). ``level_field`` adds a cell field ``level``, each cell's level (i32),
+    which filters carry to what they make: read from each cell's box, nothing stored a
+    cell. Collective over the hierarchy's ranks the first time for each ``level``,
+    when the set's topology is made and kept on the hierarchy."""
     from tack.dataset.dataset import DataSet, Field
     from tack.dataset.ghosts import Ghosts
     from tack.dataset.spaces import H1, Constant, Values
 
-    topology, positions, frame, dtype, device, schema = _parts(amr)
-    boxes = [box for _, box in amr]
+    topology, positions, frame, dtype, device, schema = _parts(amr, level)
+    boxes = [box for lv, box in amr if level is None or lv == level]
     with device:
         data = DataSet(topology, positions, dtype=dtype, **frame)
         if not boxes:
@@ -371,6 +412,8 @@ def box_set(amr, fields=None):
                 data.fields[name] = Field(target, values, unit)
             data.ghosts = Ghosts(cells=tack.empty((0,), tack.u8),
                                  points=tack.empty((0,), tack.u8))
+            if level_field:
+                data.fields["level"] = Field(Constant(data), tack.empty((0,), tack.i32))
             return data
         first = boxes[0]
         names = list(first.fields) if fields is None else list(fields)
@@ -400,11 +443,26 @@ def box_set(amr, fields=None):
             data.fields[name] = Field(target, arrays._joined(values), parts[0].unit)
         data.ghosts = Ghosts(cells=arrays._joined([box.ghosts.cells for box in boxes]),
                              points=arrays._joined([box.ghosts.points for box in boxes]))
+        if level_field:
+            if "level" in data.fields:
+                raise ValueError("level_field adds a cell field 'level', which the boxes "
+                                 "have already")
+            starts = np.concatenate([[0], np.cumsum(np.prod(topology.box_cells, axis=1))])
+            shift = _bucket_shift(starts)
+            data.fields["level"] = Field(Constant(data), _BoxValues(
+                tack.array(starts.astype(np.int64), tack.i64),
+                tack.array(topology.box_levels.astype(np.int32), tack.i32),
+                tack.array(_buckets(starts, shift), tack.i64), shift, tack.i32))
     return data
 
 
-def over_box_set(data, fields=None):
-    """``data``'s box set if it is an ``AMRDataSet`` (``box_set``), else ``data``."""
+def over_box_set(data, fields=None, level=None, level_field=False):
+    """``data``'s box set if it is an ``AMRDataSet`` (``box_set``), else ``data``, which
+    takes neither ``level`` nor ``level_field`` (they are a hierarchy's)."""
     from tack.dataset.amr import AMRDataSet
 
-    return box_set(data, fields) if isinstance(data, AMRDataSet) else data
+    if isinstance(data, AMRDataSet):
+        return box_set(data, fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
+    return data
