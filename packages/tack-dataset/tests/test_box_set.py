@@ -432,8 +432,9 @@ def test_the_box_table_finds_the_lowest_box_holding_an_index(d, closed):
     from tack.dataset._box_table import box_table
 
     amr = hierarchy(d)
-    table = box_table(amr, tack.device("cpu"))
-    assert box_table(amr, tack.device("cpu")) is table
+    device = tack.get_default_device()      # where the queries below are made
+    table = box_table(amr, device)
+    assert box_table(amr, device) is table
     rng = np.random.default_rng(7)
     for level in range(amr.num_levels):
         boxes = amr._boxes[level]
