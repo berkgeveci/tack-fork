@@ -19,6 +19,16 @@ clip_module = importlib.import_module("tack.dataset.algorithms.clip")
 pytestmark = pytest.mark.quick
 
 
+@pytest.fixture(params=[None, 1], ids=["own-backend", "cut-cells-apart"], autouse=True)
+def _split(request):
+    """Each test both ways: cut cells written with the others (the CPU's way) and by
+    a launch of their own (the GPUs')."""
+    structured = importlib.import_module("tack.dataset.algorithms._clip_structured")
+    structured._SPLIT = request.param
+    yield
+    structured._SPLIT = None
+
+
 def _both(data, *args, **kwargs):
     ours = td.clip(data, *args, **kwargs)
     clip_module._STRUCTURED = False
