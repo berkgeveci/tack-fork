@@ -216,6 +216,26 @@ def _metrics(ja, jb, jc):
     return ra, rb, rc
 
 
+@tack.func
+def _gradient_at(values, vs, vo, positions, marks, bit, masked, p, i, j, k, nx, ny, nz, cap,
+                 starts, lengths, weights, span):
+    """The gradient at point ``p``, ``(i, j, k)`` of a grid of ``(nx, ny, nz)`` points
+    (``p`` its place in the arrays, the grid's points x fastest from ``p - i - nx (j +
+    ny k)``)."""
+    la, ra = _reach(marks, bit, masked, p, i, nx, 1, cap)
+    lb, rb = _reach(marks, bit, masked, p, j, ny, nx, cap)
+    lc, rc = _reach(marks, bit, masked, p, k, nz, nx * ny, cap)
+    ua, ja = _apply(values, vs, vo, positions, p, 1, la, ra, cap, starts,
+                    lengths, weights, span)
+    ub, jb = _apply(values, vs, vo, positions, p, nx, lb, rb, cap, starts,
+                    lengths, weights, span)
+    uc, jc = _apply(values, vs, vo, positions, p, nx * ny, lc, rc, cap, starts,
+                    lengths, weights, span)
+    ja, jb, jc = _completed(ja, jb, jc, la + ra == 0, lb + rb == 0, lc + rc == 0)
+    da, db, dc = _metrics(ja, jb, jc)
+    return da * ua + db * ub + dc * uc
+
+
 @tack.kernel
 def _gradient(values, vs, vo, width, comp, positions, marks, bit, masked, nan, nx, ny, nz,
               cap, starts, lengths, weights, span, count, out):
@@ -226,24 +246,53 @@ def _gradient(values, vs, vo, width, comp, positions, marks, bit, masked, nan, n
             out[base + 1] = nan
             out[base + 2] = nan
         else:
-            i = p % nx
-            j = (p // nx) % ny
-            k = p // (nx * ny)
-            la, ra = _reach(marks, bit, masked, p, i, nx, 1, cap)
-            lb, rb = _reach(marks, bit, masked, p, j, ny, nx, cap)
-            lc, rc = _reach(marks, bit, masked, p, k, nz, nx * ny, cap)
-            ua, ja = _apply(values, vs, vo, positions, p, 1, la, ra, cap, starts,
-                            lengths, weights, span)
-            ub, jb = _apply(values, vs, vo, positions, p, nx, lb, rb, cap, starts,
-                            lengths, weights, span)
-            uc, jc = _apply(values, vs, vo, positions, p, nx * ny, lc, rc, cap, starts,
-                            lengths, weights, span)
-            ja, jb, jc = _completed(ja, jb, jc, la + ra == 0, lb + rb == 0, lc + rc == 0)
-            da, db, dc = _metrics(ja, jb, jc)
-            g = da * ua + db * ub + dc * uc
+            g = _gradient_at(values, vs, vo, positions, marks, bit, masked, p, p % nx,
+                             (p // nx) % ny, p // (nx * ny), nx, ny, nz, cap, starts,
+                             lengths, weights, span)
             out[base] = g[0]
             out[base + 1] = g[1]
             out[base + 2] = g[2]
+
+
+@tack.func
+def _hessian_at(values, vs, vo, positions, marks, bit, masked, p, i, j, k, nx, ny, nz, cap,
+                starts, lengths, weights, span, cap2, starts2, lengths2, weights2, span2):
+    """The second derivatives at point ``p``, ``(i, j, k)`` of a grid of ``(nx, ny,
+    nz)`` points, as ``_gradient_at`` places it: a symmetric 3x3 matrix."""
+    sy = nx
+    sz = nx * ny
+    # The reach of the wider stencils; the first derivatives' is within it.
+    la, ra = _reach(marks, bit, masked, p, i, nx, 1, cap2)
+    lb, rb = _reach(marks, bit, masked, p, j, ny, sy, cap2)
+    lc, rc = _reach(marks, bit, masked, p, k, nz, sz, cap2)
+    ua, ja = _apply(values, vs, vo, positions, p, 1, la, ra, cap, starts,
+                    lengths, weights, span)
+    ub, jb = _apply(values, vs, vo, positions, p, sy, lb, rb, cap, starts,
+                    lengths, weights, span)
+    uc, jc = _apply(values, vs, vo, positions, p, sz, lc, rc, cap, starts,
+                    lengths, weights, span)
+    uaa, xaa = _apply(values, vs, vo, positions, p, 1, la, ra, cap2, starts2,
+                      lengths2, weights2, span2)
+    ubb, xbb = _apply(values, vs, vo, positions, p, sy, lb, rb, cap2, starts2,
+                      lengths2, weights2, span2)
+    ucc, xcc = _apply(values, vs, vo, positions, p, sz, lc, rc, cap2, starts2,
+                      lengths2, weights2, span2)
+    uab, xab = _mixed(values, vs, vo, positions, marks, bit, masked, p, 1, la, ra,
+                      j, ny, sy, cap, starts, lengths, weights, span)
+    uac, xac = _mixed(values, vs, vo, positions, marks, bit, masked, p, 1, la, ra,
+                      k, nz, sz, cap, starts, lengths, weights, span)
+    ubc, xbc = _mixed(values, vs, vo, positions, marks, bit, masked, p, sy, lb,
+                      rb, k, nz, sz, cap, starts, lengths, weights, span)
+    ja, jb, jc = _completed(ja, jb, jc, la + ra == 0, lb + rb == 0, lc + rc == 0)
+    da, db, dc = _metrics(ja, jb, jc)
+    g = da * ua + db * ub + dc * uc
+    # The chain rule: the index-space second derivatives less the grid's own
+    # curvature along the gradient, then to world axes on both sides.
+    m = tack.mat3([uaa - g.dot(xaa), uab - g.dot(xab), uac - g.dot(xac)],
+                  [uab - g.dot(xab), ubb - g.dot(xbb), ubc - g.dot(xbc)],
+                  [uac - g.dot(xac), ubc - g.dot(xbc), ucc - g.dot(xcc)])
+    r = tack.mat3(da, db, dc)
+    return r.transpose() @ m @ r
 
 
 @tack.kernel
@@ -256,43 +305,9 @@ def _hessian(values, vs, vo, width, comp, positions, marks, bit, masked, nan, nx
             for c in range(9):
                 out[base + c] = nan
         else:
-            i = p % nx
-            j = (p // nx) % ny
-            k = p // (nx * ny)
-            sy = nx
-            sz = nx * ny
-            # The reach of the wider stencils; the first derivatives' is within it.
-            la, ra = _reach(marks, bit, masked, p, i, nx, 1, cap2)
-            lb, rb = _reach(marks, bit, masked, p, j, ny, sy, cap2)
-            lc, rc = _reach(marks, bit, masked, p, k, nz, sz, cap2)
-            ua, ja = _apply(values, vs, vo, positions, p, 1, la, ra, cap, starts,
-                            lengths, weights, span)
-            ub, jb = _apply(values, vs, vo, positions, p, sy, lb, rb, cap, starts,
-                            lengths, weights, span)
-            uc, jc = _apply(values, vs, vo, positions, p, sz, lc, rc, cap, starts,
-                            lengths, weights, span)
-            uaa, xaa = _apply(values, vs, vo, positions, p, 1, la, ra, cap2, starts2,
-                              lengths2, weights2, span2)
-            ubb, xbb = _apply(values, vs, vo, positions, p, sy, lb, rb, cap2, starts2,
-                              lengths2, weights2, span2)
-            ucc, xcc = _apply(values, vs, vo, positions, p, sz, lc, rc, cap2, starts2,
-                              lengths2, weights2, span2)
-            uab, xab = _mixed(values, vs, vo, positions, marks, bit, masked, p, 1, la, ra,
-                              j, ny, sy, cap, starts, lengths, weights, span)
-            uac, xac = _mixed(values, vs, vo, positions, marks, bit, masked, p, 1, la, ra,
-                              k, nz, sz, cap, starts, lengths, weights, span)
-            ubc, xbc = _mixed(values, vs, vo, positions, marks, bit, masked, p, sy, lb,
-                              rb, k, nz, sz, cap, starts, lengths, weights, span)
-            ja, jb, jc = _completed(ja, jb, jc, la + ra == 0, lb + rb == 0, lc + rc == 0)
-            da, db, dc = _metrics(ja, jb, jc)
-            g = da * ua + db * ub + dc * uc
-            # The chain rule: the index-space second derivatives less the grid's own
-            # curvature along the gradient, then to world axes on both sides.
-            m = tack.mat3([uaa - g.dot(xaa), uab - g.dot(xab), uac - g.dot(xac)],
-                          [uab - g.dot(xab), ubb - g.dot(xbb), ubc - g.dot(xbc)],
-                          [uac - g.dot(xac), ubc - g.dot(xbc), ucc - g.dot(xcc)])
-            r = tack.mat3(da, db, dc)
-            h = r.transpose() @ m @ r
+            h = _hessian_at(values, vs, vo, positions, marks, bit, masked, p, p % nx,
+                            (p // nx) % ny, p // (nx * ny), nx, ny, nz, cap, starts,
+                            lengths, weights, span, cap2, starts2, lengths2, weights2, span2)
             out[base] = h[0, 0]
             out[base + 1] = h[0, 1]
             out[base + 2] = h[0, 2]
@@ -302,6 +317,158 @@ def _hessian(values, vs, vo, width, comp, positions, marks, bit, masked, nan, nx
             out[base + 6] = h[2, 0]
             out[base + 7] = h[2, 1]
             out[base + 8] = h[2, 2]
+
+
+@tack.device_class
+class _OwnInGrown:
+    """Each own point (or cell) of a hierarchy's box set ``e``, in its box's grid grown
+    by a ghost layer (``amr.box_set(layers=n)``): its place there and its ``(i, j, k)``
+    in that grid of ``(nx, ny, nz)``. The box by a table of buckets of ``2**shift``
+    entries (``starts`` each box's first, then the total; ``first`` each bucket's
+    first box; ``box_set._buckets``), as ``_BoxSetPoints`` finds a point's."""
+
+    def __init__(self, starts, first, shift, own, grown, offset, grown_starts):
+        self.starts, self.first, self.shift = starts, first, shift
+        self.own, self.grown, self.offset = own, grown, offset
+        self.grown_starts = grown_starts
+
+    @tack.func
+    def place(self, e):
+        b = self.first[e >> self.shift]
+        while self.starts[b + 1] <= e:
+            b += 1
+        local = e - self.starts[b]
+        ox = self.own[3 * b]
+        oy = self.own[3 * b + 1]
+        i = local % ox + self.offset[3 * b]
+        j = (local // ox) % oy + self.offset[3 * b + 1]
+        k = local // (ox * oy) + self.offset[3 * b + 2]
+        nx = self.grown[3 * b]
+        ny = self.grown[3 * b + 1]
+        nz = self.grown[3 * b + 2]
+        return self.grown_starts[b] + i + nx * (j + ny * k), i, j, k, nx, ny, nz
+
+
+@tack.kernel
+def _box_gradient(where, values, vs, vo, width, comp, positions, marks, bit, masked, nan,
+                  cap, starts, lengths, weights, span, count, out):
+    # _gradient at a hierarchy's own points (cells), each in its box's grown grid.
+    for e in range(count):
+        p, i, j, k, nx, ny, nz = where.place(e)
+        base = (e * width + comp) * 3
+        if masked != 0 and (marks[p] & bit) != 0:
+            out[base] = nan
+            out[base + 1] = nan
+            out[base + 2] = nan
+        else:
+            g = _gradient_at(values, vs, vo, positions, marks, bit, masked, p, i, j, k, nx,
+                             ny, nz, cap, starts, lengths, weights, span)
+            out[base] = g[0]
+            out[base + 1] = g[1]
+            out[base + 2] = g[2]
+
+
+@tack.kernel
+def _box_hessian(where, values, vs, vo, width, comp, positions, marks, bit, masked, nan,
+                 cap, starts, lengths, weights, span, cap2, starts2, lengths2, weights2,
+                 span2, count, out):
+    # _hessian at a hierarchy's own points (cells), each in its box's grown grid.
+    for e in range(count):
+        p, i, j, k, nx, ny, nz = where.place(e)
+        base = (e * width + comp) * 9
+        if masked != 0 and (marks[p] & bit) != 0:
+            for c in range(9):
+                out[base + c] = nan
+        else:
+            h = _hessian_at(values, vs, vo, positions, marks, bit, masked, p, i, j, k, nx,
+                            ny, nz, cap, starts, lengths, weights, span, cap2, starts2,
+                            lengths2, weights2, span2)
+            out[base] = h[0, 0]
+            out[base + 1] = h[0, 1]
+            out[base + 2] = h[0, 2]
+            out[base + 3] = h[1, 0]
+            out[base + 4] = h[1, 1]
+            out[base + 5] = h[1, 2]
+            out[base + 6] = h[2, 0]
+            out[base + 7] = h[2, 1]
+            out[base + 8] = h[2, 2]
+
+
+def _of_hierarchy(amr, name, order, derivative):
+    """``finite_differences`` of a hierarchy's field ``name``: on its box set grown by
+    ``order // 2`` ghost cells, the centered stencils' reach (``amr.box_set(layers=n)``:
+    siblings' values, or the coarser level's), at each own point (cell) as its grown box alone
+    gives it; a field on the box set (``amr.box_set()``), which ``with_field`` puts
+    on the boxes."""
+    from tack.dataset.algorithms.cell_centers import cell_centers
+    from tack.dataset.box_set import _bucket_shift, _buckets
+
+    if not isinstance(name, str):
+        raise TypeError("finite_differences of an AMRDataSet takes a field by name")
+    own = amr.box_set([name])
+    dtype = own.dtype
+    table1 = _table(order, 1, dtype)
+    table2 = _table(order, 2, dtype) if derivative == 2 else None
+    # A stencil is centered where a point has order // 2 others on each side: that
+    # many ghost cells give every own point its centered stencil across box faces.
+    # (The edge stencils, which reach further, are for the domain's edges, which
+    # have no ghost cells.)
+    grown = amr.box_set([name], layers=order // 2)
+    field = _with_basis(own, _field(own, name))
+    if not isinstance(field.space, (H1, Constant)) or (
+            isinstance(field.space, H1) and field.space.order != 1):
+        raise NotImplementedError(f"finite_differences of a field on {field.space!r}: point "
+                                  "data (order 1) or cell data only")
+    points = isinstance(field.space, H1)
+    d = amr.dimension
+    live = np.arange(3) < d
+    extra = 1 if points else 0
+    own_dims = np.where(live, own.topology.box_cells + extra, 1).astype(np.int64)
+    grown_dims = np.where(live, grown.topology.box_cells + extra, 1).astype(np.int64)
+    offset = (np.asarray(own.topology.box_lo, np.int64).reshape(-1, 3)
+              - np.asarray(grown.topology.box_lo, np.int64).reshape(-1, 3))
+    offset[:, d:] = 0
+    starts = np.concatenate([[0], np.cumsum(np.prod(own_dims, axis=1))]).astype(np.int64)
+    grown_starts = np.concatenate([[0], np.cumsum(np.prod(grown_dims, axis=1))[:-1]])
+    width = width_of(field.values) or 1
+    per = 3 if derivative == 1 else 9
+    n = int(starts[-1])
+    out = tack.empty((n,), tack.vec(per * width, dtype))
+    unit = units.derived(units.delta(field.unit), (own.unit, -derivative))
+    space = Values(own, "points" if points else "cells")
+    if not n:
+        return Field(space, out, unit)
+    source = _field(grown, name)
+    values = materialize(source.values)
+    if isinstance(values, SoaArray):
+        reads = [(c, 1, 0) for c in values.components]
+    else:
+        flat = values._scalar_view() if width_of(source.values) else values
+        reads = [(flat, width, comp) for comp in range(width)]
+    if arrays.dtype_of(source.values) != dtype:
+        reads = [(v.astype(dtype), vs, vo) for v, vs, vo in reads]
+    positions = grown.geometry.values if points else cell_centers(grown).values
+    marks, bit, masked = _hidden(grown, source)
+
+    def i64(a):
+        return tack.array(np.ascontiguousarray(np.asarray(a, np.int64).reshape(-1)), tack.i64)
+
+    shift = _bucket_shift(starts)
+    where = _OwnInGrown(i64(starts), i64(_buckets(starts, shift)), shift, i64(own_dims),
+                        i64(grown_dims), i64(offset), i64(grown_starts))
+    starts1, lengths1, weights1, cap1, span1 = table1
+    target = out._scalar_view()
+    nan = float("nan")
+    for comp, (flat, vs, vo) in enumerate(reads):
+        if derivative == 1:
+            _box_gradient(where, flat, vs, vo, width, comp, positions, marks, bit, masked, nan,
+                          cap1, starts1, lengths1, weights1, span1, n, target)
+        else:
+            starts2, lengths2, weights2, cap2, span2 = table2
+            _box_hessian(where, flat, vs, vo, width, comp, positions, marks, bit, masked, nan,
+                         cap1, starts1, lengths1, weights1, span1, cap2, starts2, lengths2,
+                         weights2, span2, n, target)
+    return Field(space, out, unit)
 
 
 def _grid(data, field):
@@ -373,11 +540,21 @@ def finite_differences(data, field, order=2, derivative=1):
     line). Where the positions' derivatives are singular the derivatives are zero,
     as VTK leaves them. This differs from ``gradients(at="points")``, which
     averages each cell's derivative of the field's interpolant at the point: that
-    is right for finite element data, these for data sampled on a grid."""
+    is right for finite element data, these for data sampled on a grid.
+
+    Of an ``AMRDataSet`` (``field`` by name): over its box set grown by ``order // 2``
+    ghost cells, the centered stencils' reach (``amr.box_set(layers=n)``, the
+    siblings' values or the coarser level's), each own point (cell) as its grown box alone gives it, so
+    stencils cross box faces instead of turning one-sided there; a field on the box
+    set (``amr.box_set()``), which ``amr.with_field`` puts on the boxes."""
     if order not in _ORDERS:
         raise ValueError(f"finite_differences' order is 2, 4 or 6, not {order!r}")
     if derivative not in (1, 2):
         raise ValueError(f"finite_differences' derivative is 1 or 2, not {derivative!r}")
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        return _of_hierarchy(data, field, order, derivative)
     if not isinstance(data.topology, StructuredTopology):
         raise TypeError("finite_differences takes a structured grid (an image, a rectilinear "
                         f"or a curvilinear grid), not {type(data.topology).__name__}")

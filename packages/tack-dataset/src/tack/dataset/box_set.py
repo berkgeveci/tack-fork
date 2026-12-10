@@ -40,11 +40,12 @@ __all__ = ["FILTERS", "BoxSetTopology", "box_set"]
 #: it gives box by box (D5). Any other filter refuses a hierarchy by name.
 FILTERS = ("average_down", "cell_centers", "cell_geometry", "cell_quality", "clip",
            "contour", "cross", "dot", "entropy", "extract_cells", "extract_geometry",
-           "extract_points", "extract_surface", "flow_quantities", "ghost_cells",
-           "gradients", "implicit_values", "integrate", "isovolume", "log_values",
-           "magnitude", "mask", "mask_points", "point_elevation", "probe", "project",
-           "slice", "slice_plane", "statistics", "subdivide", "tetrahedralize",
-           "threshold", "update_ghosts", "values_at_centers", "voxelize")
+           "extract_points", "extract_surface", "finite_differences", "flow_quantities",
+           "ghost_cells", "gradients", "implicit_values", "integrate", "isovolume",
+           "log_values", "magnitude", "mask", "mask_points", "point_elevation", "probe",
+           "project", "slice", "slice_plane", "statistics", "subdivide",
+           "tetrahedralize", "threshold", "update_ghosts", "values_at_centers",
+           "voxelize")
 
 
 class _BoxSetQuads:

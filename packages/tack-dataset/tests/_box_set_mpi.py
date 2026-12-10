@@ -170,6 +170,20 @@ def main():
             piece = piece if hasattr(piece, "num_cells") else next(iter(piece))
             assert (comm.allreduce(piece.num_cells)
                     == td.extract_geometry(alone, sphere, fields=[]).num_cells), (d, deal)
+            # finite_differences (order 4, two ghost layers from other ranks' boxes):
+            # each box's points one process's.
+            def differences(hierarchy):
+                values = td.finite_differences(hierarchy, "p", order=4).values.numpy()
+                out, at = {}, 0
+                for level, b in hierarchy:
+                    out[(level, tuple(b.topology.offset))] = values[
+                        at:at + b.num_points].tolist()
+                    at += b.num_points
+                return out
+            every = {}
+            for part in comm.allgather(differences(amr)):
+                every.update(part)
+            assert every == differences(alone), (d, deal)
             total = comm.allreduce(mine.num_cells)
             assert total == expected, (d, deal, total, expected)
             if comm.rank == 0:
