@@ -8,7 +8,7 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.expanduser("~/Work/amrex-reader"))
+sys.path.insert(0, os.environ.get("AMREX_READER", os.path.expanduser("~/Work/amrex-reader")))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vtkmodules.vtkCommonDataModel  # noqa: F401
 from amrex_reader import read_plotfile
@@ -27,8 +27,8 @@ layout, tables = sys.argv[1], sys.argv[2] == "1"
 DEVICE = os.environ.get("TACK_TIME_DEVICE", "cpu")
 tack.set_default_device(DEVICE)
 S, V = "mag_vorticity", "velocity"
-amr = vtk_to_dataset(read_plotfile(os.path.expanduser("~/Data/amrwind/plt255900"),
-                                   fields=[S, V]), copy=(layout == "joined"))
+amr = vtk_to_dataset(read_plotfile(os.environ.get("AMRWIND_PLOT", os.path.expanduser("~/Data/amrwind/plt255900")),
+                                   fields=[S, V]), copy=True)
 if layout != "joined":
     t = time.perf_counter()
     amr = rebuilt(amr, [S, V], layout)

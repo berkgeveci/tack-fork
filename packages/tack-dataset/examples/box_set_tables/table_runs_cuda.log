@@ -1,0 +1,58 @@
+load 1.23 0.95 0.51; gpu 152 MiB, 0 %
+[cuda] joined, copy, in place
+  box_set (join)             302 / 45 ms   peak 0.00 / 0.00 GiB
+  field types: Array, Array
+  threshold                  1188 / 149 / 148 / 149 ms   peak 6.39 / 6.39 GiB
+  magnitude (velocity)       109 / 38 / 38 / 38 ms   peak 0.68 / 0.68 GiB
+  integrate                  974 / 76 / 76 / 80 ms   peak 3.58 / 3.58 GiB
+  project to points          785 / 75 / 75 / 75 ms   peak 0.78 / 0.77 GiB
+load 3.28 1.64 0.78; gpu 152 MiB, 0 %
+ValueError: Field was given arrays on two devices (cpu and cuda:0); a launch runs on one. Copy them to one device first (a.to_device(...)).
+load 2.41 1.65 0.82; gpu 152 MiB, 0 %
+  (separate arrays made in 4.8 s)
+[cuda] separate, table, in place, by box
+  box_set (join)             362 / 59 ms   peak 0.00 / 0.00 GiB
+  field types: _TableScalars, _TableVec3
+load 2.35 1.75 0.90; gpu 3254 MiB, 5 %
+tack.runtime.backend.DeviceMemoryError: CUDA is out of memory for 182869504 bytes
+load 2.31 1.79 0.93; gpu 12824 MiB, 0 %
+tack.runtime.backend.DeviceMemoryError: CUDA is out of memory for 1462956032 bytes
+ALL DONE
+load 2.44 1.72 0.86; gpu 278 MiB, 0 %
+  (separate arrays made in 7.7 s)
+[cuda] separate, copy, in place
+  box_set (join)             3070 / 74 ms   peak 2.73 / 0.00 GiB
+  field types: Array, Array
+  threshold                  242 / 187 / 185 / 189 ms   peak 6.39 / 6.39 GiB
+  magnitude (velocity)       54 / 53 / 53 / 53 ms   peak 0.68 / 0.68 GiB
+  integrate                  125 / 93 / 93 / 88 ms   peak 3.58 / 3.58 GiB
+  project to points          223 / 90 / 87 / 87 ms   peak 0.78 / 0.77 GiB
+load 2.31 1.79 0.93; gpu 152 MiB, 0 %
+tack.runtime.backend.DeviceMemoryError: CUDA is out of memory for 1644754032 bytes
+load 3.78 2.31 1.14; gpu 6843 MiB, 0 %
+  (fab arrays made in 9.0 s)
+[cuda] fab, copy, in place
+  box_set (join)             9469 / 357 ms   peak 4.77 / 0.00 GiB
+  field types: Array, Array
+  threshold                  509 / 457 / 455 / 454 ms   peak 6.39 / 6.39 GiB
+  magnitude (velocity)       248 / 188 / 189 / 188 ms   peak 0.68 / 0.68 GiB
+  integrate                  267 / 235 / 266 / 231 ms   peak 3.58 / 3.58 GiB
+  project to points          365 / 227 / 228 / 230 ms   peak 0.78 / 0.77 GiB
+load 3.77 2.47 1.27; gpu 278 MiB, 0 %
+  (fab arrays made in 9.0 s)
+[cuda] fab, table, in place, by box
+  box_set (join)             397 / 58 ms   peak 0.01 / 0.00 GiB
+  field types: _TableFabScalars, _TableFabVec3
+  threshold                  515 / 164 / 163 / 163 ms   peak 6.39 / 6.39 GiB
+  magnitude (velocity)       299 / 47 / 47 / 47 ms   peak 0.68 / 0.68 GiB
+  integrate                  293 / 84 / 83 / 91 ms   peak 3.58 / 3.58 GiB
+  project to points          841 / 79 / 79 / 79 ms   peak 0.78 / 0.77 GiB
+ALL DONE
+  (separate arrays made in 10.1 s)
+[cuda] separate, table, in place, by box
+  box_set (join)             422 / 72 ms   peak 0.01 / 0.00 GiB
+  field types: _TableScalars, _TableVec3
+  threshold                  375 / 232 / 230 / 228 ms   peak 6.39 / 6.39 GiB
+  magnitude (velocity)       65 / 51 / 52 / 51 ms   peak 0.68 / 0.68 GiB
+  integrate                  357 / 94 / 93 / 91 ms   peak 3.58 / 3.58 GiB
+  project to points          1498 / 119 / 141 / 118 ms   peak 0.78 / 0.77 GiB
