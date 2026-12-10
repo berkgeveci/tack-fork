@@ -150,3 +150,19 @@ def test_box_sets_across_mpi_ranks(mpiexec):
     for ranks in (2, 3):
         run = mpiexec(ranks, script, get_backend().name)
         assert run.returncode == 0 and run.stdout.count("ok:") == 4, run.stdout + run.stderr
+
+
+def test_the_point_buckets_are_as_large_as_the_smallest_box():
+    """A bucket of the points' table has as many points as the smallest box, rounded
+    down to a power of two, at least 16, so a lookup steps through one box at most
+    (the boxes above, smaller than that, step through more: their positions are held
+    to the boxes' above)."""
+    from tack.dataset.box_set import _bucket_shift
+
+    assert _bucket_shift([0, 729, 1458]) == 9                 # 8^3 cells
+    assert _bucket_shift([0, 4913, 4913 + 729]) == 9          # the smaller decides
+    assert _bucket_shift([0, 17 ** 3, 2 * 17 ** 3]) == 12     # AMR-Wind's 16^3
+    assert _bucket_shift([0, 15, 30]) == 4                    # at least 16
+    amr = hierarchy(3)
+    data = amr.box_set()
+    assert data.geometry.values.shift == 4

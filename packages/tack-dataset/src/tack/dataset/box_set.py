@@ -15,7 +15,8 @@ D1 and D2).
 - **Not a structured topology**, so filters take their general paths, through views.
 - **Positions are implicit** (``_BoxSetPoints``), each box's from its image: a cell's
   corners are read in its own box (``_BoxPointAddress``), a point by its id through a
-  table of 512-point buckets, each holding the first box that starts in it.
+  table of buckets of points (as many as the smallest box has, rounded down to a power
+  of two), each holding the first box that starts in it.
 - **Fields are the hierarchy's joined arrays, the marks its joined marks**, so refined
   and hidden cells are masked as they are in each box.
 
@@ -133,25 +134,37 @@ class _BoxSetHexahedra:
         return [c[0] + a, c[1] + b, c[2] % self.cz + d]
 
 
-#: log2 of the points in a bucket of ``_BoxSetPoints``' table: 512, fewer than a box
-#: of 8^3 cells has (9^3), so a bucket of such boxes spans at most two.
-_BUCKET_SHIFT = tack.constant(9)
+#: log2 of the fewest points in a bucket of ``_BoxSetPoints``' table: a box set of
+#: boxes smaller than that steps through several boxes a lookup, rather than have a
+#: table entry for every few points.
+_LEAST_BUCKET_SHIFT = 4
+
+
+def _bucket_shift(starts):
+    """log2 of the points in a bucket of the table of boxes starting at ``starts``
+    (then the total): the largest power of two no larger than the smallest box's
+    count, so a bucket spans at most two boxes and a lookup steps at most once (at
+    least ``2**_LEAST_BUCKET_SHIFT``)."""
+    counts = np.diff(np.asarray(starts, np.int64))
+    least = int(counts.min()) if len(counts) else 1
+    return max(_LEAST_BUCKET_SHIFT, least.bit_length() - 1)
 
 
 @tack.device_class
 class _BoxSetPoints(_Implicit):
     """Every box's points end to end, each from its box's image.
 
-    Point ``p``'s box comes from a table of each bucket of ``2**_BUCKET_SHIFT``
-    points' first box (``first``), then as many steps as boxes start in the bucket
-    after it: one at most where every box has a bucket's points or more, as
-    AMR-Wind's do. (A binary search of its 15,598 boxes for every corner made
+    Point ``p``'s box comes from a table of each bucket of ``2**shift`` points'
+    first box (``first``), then as many steps as boxes start in the bucket after it:
+    one at most, since a bucket has no more points than the smallest box
+    (``_bucket_shift``), unless the boxes have fewer than 16. (A binary search of its 15,598 boxes for every corner made
     ``cell_quality`` 2.6 times slower.) The position is then the box's ``origin +
     (i, j, k) * spacing``, as the box's own ``UniformCoordinates`` gives it. A cell's
     corners need no search: ``get_box_ijk`` reads (i, j, k) of a box it is told."""
 
-    def __init__(self, starts, origin, spacing, dims, first, dtype):
+    def __init__(self, starts, origin, spacing, dims, first, shift, dtype):
         self.starts = starts
+        self.shift = shift
         self.origin = origin
         self.spacing = spacing
         self.dims = dims
@@ -167,7 +180,7 @@ class _BoxSetPoints(_Implicit):
 
     @tack.func
     def get(self, p):
-        b = self.first[p >> _BUCKET_SHIFT]
+        b = self.first[p >> self.shift]
         while self.starts[b + 1] <= p:
             b += 1
         local = p - self.starts[b]
@@ -314,15 +327,16 @@ def _parts(amr):
         live = np.arange(3) < amr.dimension
         points = np.prod(np.where(live, cells + 1, 1), axis=1)
         starts = np.concatenate([[0], np.cumsum(points)]).astype(np.int64)
-        buckets = (int(starts[-1]) >> int(_BUCKET_SHIFT)) + 1
-        first = np.searchsorted(starts, np.arange(buckets, dtype=np.int64)
-                                << int(_BUCKET_SHIFT), side="right") - 1
+        shift = _bucket_shift(starts)
+        buckets = (int(starts[-1]) >> shift) + 1
+        first = np.searchsorted(starts, np.arange(buckets, dtype=np.int64) << shift,
+                                side="right") - 1
         positions = _BoxSetPoints(
             tack.array(starts, tack.i64),
             tack.array(rows[:, 0:3].reshape(-1).astype(dtype.numpy_dtype), dtype),
             tack.array(rows[:, 3:6].reshape(-1).astype(dtype.numpy_dtype), dtype),
             tack.array(rows[:, 6:9].reshape(-1).astype(np.int64), tack.i64),
-            tack.array(np.maximum(first, 0).astype(np.int64), tack.i64), dtype)
+            tack.array(np.maximum(first, 0).astype(np.int64), tack.i64), shift, dtype)
     amr._box_set_parts = (topology, positions, frame, dtype, device, schema)
     return amr._box_set_parts
 
