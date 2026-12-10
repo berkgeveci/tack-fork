@@ -609,14 +609,55 @@ def plane_boxes(data, plane, values):
     return keep
 
 
-def stacked(data, fields=None, keep=None):
+@tack.device_class
+class _StackedPointValues(_Implicit):
+    """A point field of the box set in a group's stacked order (``_stacked_points``'
+    order), read where it is: entry ``t`` is point ``t % per_box`` of the group's box
+    ``t // per_box``."""
+
+    def __init__(self, values, boxes, point_start, per_box, length):
+        self.values, self.boxes, self.point_start = values, boxes, point_start
+        self.per_box = per_box
+        _metadata(self, length, arrays.width_of(values), arrays.dtype_of(values))
+
+    @tack.func
+    def get(self, t):
+        return self.values[self.point_start[self.boxes[t // self.per_box]]
+                           + t % self.per_box]
+
+
+@tack.device_class
+class _StackedCellValues(_Implicit):
+    """A cell field of the box set in a group's stacked order (``_stacked_cells``'),
+    read where it is; a hidden layer between boxes reads the box's first layer."""
+
+    def __init__(self, values, boxes, cell_start, layer, depth, length):
+        self.values, self.boxes, self.cell_start = values, boxes, cell_start
+        self.layer, self.depth = layer, depth
+        _metadata(self, length, arrays.width_of(values), arrays.dtype_of(values))
+
+    @tack.func
+    def get(self, t):
+        row = t // self.layer
+        q = row // (self.depth + 1)
+        k = row % (self.depth + 1)
+        if k == self.depth:
+            k = 0
+        return self.values[self.cell_start[self.boxes[q]] + k * self.layer
+                           + t % self.layer]
+
+
+def stacked(data, fields=None, keep=None, copied=()):
     """The box set ``data``'s groups, each a structured grid of its boxes stacked along
     their last axis, the layers of cells between boxes hidden (``Ghosts.HIDDENCELL``),
     so filters' structured paths (flying edges) run on each: ``[DataSet]``, a group
-    each, its point and cell fields (``fields``, all by default) and cell marks
-    gathered in the stacked order, one copy of each. A filter that leaves hidden cells
-    out gives each box's own result. ``keep``, a host mask over the boxes, leaves the
-    others out (a group with none, whole)."""
+    each, with the point and cell fields ``fields`` (all by default) in the stacked
+    order and the cell marks gathered so. The fields are views of the box set's
+    arrays (``_StackedPointValues``, ``_StackedCellValues``: an index computed a read, nothing
+    copied), but those in ``copied``, gathered into an array each, for a field a
+    filter reads many times (the one flying edges cuts). A filter that leaves hidden
+    cells out gives each box's own result. ``keep``, a host mask over the boxes,
+    leaves the others out (a group with none, whole)."""
     from tack.dataset.dataset import DataSet, Field
     from tack.dataset.ghosts import Ghosts
     from tack.dataset.spaces import H1, Constant, Values
@@ -659,15 +700,23 @@ def stacked(data, fields=None, keep=None):
                 element = (tack.vec(arrays.width_of(values), arrays.dtype_of(values))
                            if arrays.width_of(values) else arrays.dtype_of(values))
                 if on == "cells":
-                    gathered = tack.empty((grid.num_cells,), element)
-                    _stacked_cells(values, boxes, topology.cell_start, layer, depth,
-                                   gathered)
+                    if name in copied:
+                        gathered = tack.empty((grid.num_cells,), element)
+                        _stacked_cells(values, boxes, topology.cell_start, layer, depth,
+                                       gathered)
+                    else:
+                        gathered = _StackedCellValues(values, boxes, topology.cell_start,
+                                                      layer, depth, grid.num_cells)
                     target = (Values(piece, "cells") if isinstance(field.space, Values)
                               else Constant(piece))
                 else:
-                    gathered = tack.empty((grid.num_points,), element)
-                    _stacked_points(values, boxes, topology.point_start, nx * ny * nz,
-                                    gathered)
+                    if name in copied:
+                        gathered = tack.empty((grid.num_points,), element)
+                        _stacked_points(values, boxes, topology.point_start,
+                                        nx * ny * nz, gathered)
+                    else:
+                        gathered = _StackedPointValues(values, boxes, topology.point_start,
+                                                       nx * ny * nz, grid.num_points)
                     target = (Values(piece, "points") if isinstance(field.space, Values)
                               else H1(piece))
                 piece.fields[name] = Field(target, gathered, field.unit)
@@ -735,12 +784,14 @@ def appended(pieces):
     return out
 
 
-def by_groups(algorithm, data, *args, fields=None, keep=None, stack=None, **kwargs):
+def by_groups(algorithm, data, *args, fields=None, keep=None, stack=None, copied=(),
+              **kwargs):
     """``algorithm`` (``contour``, ``slice``) of the box set ``data`` run on each of its
     groups stacked into one structured grid (``stacked``), so it takes its structured
     path; the groups' results appended (``appended``). ``fields`` are the algorithm's
     (what it carries); ``stack``, the fields stacked (all by default: what it reads and
-    carries). ``keep``, a host mask over the boxes, leaves out those that can make
+    carries), views of the box set's arrays but those in ``copied`` (the field it
+    cuts). ``keep``, a host mask over the boxes, leaves out those that can make
     nothing."""
     if data.topology.num_cells == 0:
         return _nothing_cut(data, fields)           # a rank without boxes
@@ -748,7 +799,7 @@ def by_groups(algorithm, data, *args, fields=None, keep=None, stack=None, **kwar
         keep = keep.copy()
         keep[0] = True              # one box, which makes nothing: an empty result
     return appended([algorithm(piece, *args, fields=fields, **kwargs)
-                     for piece in stacked(data, stack, keep)])
+                     for piece in stacked(data, stack, keep, copied)])
 
 
 def _nothing_cut(data, fields):

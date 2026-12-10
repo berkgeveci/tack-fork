@@ -600,7 +600,7 @@ def contour(data, field, value, merge_points=True, fields=None, dimension=None,
 
         return by_groups(contour, data, field, value, merge_points=merge_points,
                          fields=fields, dimension=dimension, exact=exact,
-                         stack=needed(data, field, fields))
+                         stack=needed(data, field, fields), copied=(field,))
     value = _in_unit_of(_field(data, field), value, "contour's value")
     from tack.dataset.ghosts import visible
 

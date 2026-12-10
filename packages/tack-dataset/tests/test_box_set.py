@@ -300,3 +300,23 @@ def test_slice_of_a_hierarchy_is_each_boxs_slice():
     one = td.slice_plane(amr, origin, normal, level=1)
     assert one.num_cells == sum(td.slice_plane(b, origin, normal).num_cells
                                 for lv, b in amr if lv == 1)
+
+
+def test_stacked_fields_are_views_but_the_cut_one():
+    """``stacked`` puts the box set's fields in each group's stacked order as views of
+    its arrays, copying only those named ``copied`` (the field contour cuts), so a
+    cut carrying every field does not copy every field."""
+    from tack.dataset.box_set import stacked
+
+    data = hierarchy(3).box_set()
+    views = stacked(data, copied=("p",))
+    copies = stacked(data, copied=("p", "c", "v"))
+    assert len(views) == len(copies) > 1
+    for view, copy in zip(views, copies):
+        assert isinstance(view.fields["p"].values, tack.Array)
+        for name in ("c", "v"):
+            assert not isinstance(view.fields[name].values, tack.Array)
+            assert isinstance(copy.fields[name].values, tack.Array)
+            np.testing.assert_array_equal(
+                tack.arrays.materialize(view.fields[name].values).numpy(),
+                copy.fields[name].values.numpy())
