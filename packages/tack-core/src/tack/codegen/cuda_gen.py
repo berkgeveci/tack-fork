@@ -582,6 +582,11 @@ class CUDACodeGen(CFamilyCodeGen):
             return self._expr_atomic(node)
         if isinstance(node, ir.IRTableLoad):
             return self._tables.load(node, self._expr(node.index))
+        if isinstance(node, ir.IRIndirectLoad):
+            # Prototype: the table's i64 entries are device pointers.
+            c_type = _C_TYPE_MAP[node.dtype]
+            return (f"((const {c_type} * const *)({self._expr(node.table)}))"
+                    f"[{self._expr(node.box)}][{self._expr(node.index)}]")
         if isinstance(node, ir.IRBoundsCheck):
             self._needs_bounds = True
             return bounds_check_expr(self._BOUNDS_DIALECT, node, self._expr)

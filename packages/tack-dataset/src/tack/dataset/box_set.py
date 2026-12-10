@@ -460,6 +460,8 @@ def _host_address(values):
     kind = getattr(buffer, "backend_name", None)
     if kind == "metal":
         return int(buffer.metal_buffer.gpuAddress()) + int(buffer._offset)
+    if kind in ("cuda", "hip"):
+        return int(buffer.address)          # the device pointer, a view's offset included
     if kind != "cpu":
         return None
     data = buffer._data
