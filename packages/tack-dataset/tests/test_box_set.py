@@ -343,6 +343,19 @@ def test_project_of_a_hierarchy_is_each_boxs(d):
         np.concatenate([td.project(b, "p", td.Constant(b)).values.numpy() for b in boxes]))
     with pytest.raises(ValueError, match="space of its box set"):
         td.project(amr, "c", td.H1(boxes[0]))
+    # One level: its boxes' own projections, both ways; a space of another box set is
+    # refused, naming the level's.
+    for level in range(amr.num_levels):
+        mine = [b for lv, b in amr if lv == level]
+        np.testing.assert_array_equal(
+            td.project(amr, "c", td.H1, level=level).values.numpy(),
+            np.concatenate([td.project(b, "c", td.H1(b)).values.numpy() for b in mine]))
+        np.testing.assert_array_equal(
+            td.project(amr, "p", td.Constant, level=level).values.numpy(),
+            np.concatenate([td.project(b, "p", td.Constant(b)).values.numpy()
+                            for b in mine]))
+    with pytest.raises(ValueError, match=r"amr\.box_set\(level=1\)"):
+        td.project(amr, "c", td.H1(data), level=1)
 
 
 def test_contour_of_a_hierarchys_cell_field():

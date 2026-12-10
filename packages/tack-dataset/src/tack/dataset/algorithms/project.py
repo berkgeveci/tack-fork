@@ -456,8 +456,9 @@ def project(data, field, space, *, average="integral", level=None):
         if isinstance(space, type):
             space = space(data)
         elif space.topology is not data.topology:
-            raise ValueError("project of an AMRDataSet takes a space of its box set "
-                             "(td.H1(amr.box_set())) or a space's class (td.H1)")
+            within = "amr.box_set()" if level is None else f"amr.box_set(level={level})"
+            raise ValueError(f"project of an AMRDataSet takes a space of its box set "
+                             f"(td.H1({within})) or a space's class (td.H1)")
         return project(data, field, space, average=average)
     if level is not None:
         raise ValueError("level is for an AMRDataSet")
