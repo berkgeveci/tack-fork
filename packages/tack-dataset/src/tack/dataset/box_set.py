@@ -450,13 +450,17 @@ class _FabCells(_Implicit):
 
 
 def _host_address(values):
-    """The address of a stored CPU array's first value, or None."""
+    """The address of a stored array's first value: on the CPU its host address, on
+    Metal its GPU address (``gpuAddress`` plus the array's offset); or None."""
     from tack.lang.array import Array
 
     if type(values) is not Array or values.layout != "aos":
         return None
     buffer = values._buffer
-    if getattr(buffer, "backend_name", None) != "cpu":
+    kind = getattr(buffer, "backend_name", None)
+    if kind == "metal":
+        return int(buffer.metal_buffer.gpuAddress()) + int(buffer._offset)
+    if kind != "cpu":
         return None
     data = buffer._data
     if not data.flags.c_contiguous:
@@ -486,16 +490,23 @@ def _table_of(values, box_cells):
             tack.zeros((1,), dtype), tack.array(starts, tack.i64),
             tack.array(_buckets(starts, shift), tack.i64), shift)
     count = int(starts[-1])
+    resident = None
+    if getattr(stored[0]._buffer, "backend_name", None) == "metal":
+        from tack.runtime import metal
+
+        resident = metal.declare_indirect(stored[0]._device,
+                                          [v._buffer.metal_buffer for v in stored])
     if fabs:
         dims = np.array([(v.nx, v.ny, v.nz) for v in values], np.int64).ravel()
         g = values[0].g
         if any(v.g != g for v in values):
             return None
         cls = _TableFabVec3 if width == 3 else _TableFabScalars
-        return cls(*args, tack.array(dims, tack.i64), g, list(stored), count, dtype)
+        return cls(*args, tack.array(dims, tack.i64), g, [list(stored), resident], count,
+                   dtype)
     cls = _TableVec3 if width == 3 else _TableScalars
     dims = tack.array(np.asarray(box_cells, np.int64).reshape(-1, 3).ravel(), tack.i64)
-    return cls(*args, dims, list(stored), count, dtype)
+    return cls(*args, dims, [list(stored), resident], count, dtype)
 
 
 class BoxSetTopology(_Topology):

@@ -24,6 +24,8 @@ from tack.runtime import memory_stats
 from table_study import rebuilt
 
 layout, tables = sys.argv[1], sys.argv[2] == "1"
+DEVICE = os.environ.get("TACK_TIME_DEVICE", "cpu")
+tack.set_default_device(DEVICE)
 S, V = "mag_vorticity", "velocity"
 amr = vtk_to_dataset(read_plotfile(os.path.expanduser("~/Data/amrwind/plt255900"),
                                    fields=[S, V]), copy=(layout == "joined"))
@@ -52,7 +54,7 @@ def timed(label, call, repeat=4):
     return out
 
 
-print(f"{layout}, {'table' if tables else 'copy'}{', in place' if os.environ.get('TACK_TABLES_IN_PLACE') else ''}{', by box' if tables and os.environ.get('TACK_TABLES_BY_BOX', '1') == '1' else ''}", flush=True)
+print(f"[{DEVICE}{' ' + os.environ.get('TACK_METAL_INDIRECT', 'use') if DEVICE == 'metal' and tables else ''}] {layout}, {'table' if tables else 'copy'}{', in place' if os.environ.get('TACK_TABLES_IN_PLACE') else ''}{', by box' if tables and os.environ.get('TACK_TABLES_BY_BOX', '1') == '1' else ''}", flush=True)
 s = timed("box_set (join)", lambda: amr.box_set([S, V]), repeat=2)
 print(f"  field types: {type(s.fields[S].values).__name__}, "
       f"{type(s.fields[V].values).__name__}", flush=True)

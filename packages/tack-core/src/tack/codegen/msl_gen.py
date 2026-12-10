@@ -498,6 +498,13 @@ class MSLCodeGen(CFamilyCodeGen):
     def _expr(self, node) -> str:
         if isinstance(node, ir.IRTableLoad):
             return self._tables.load(node, self._expr(node.index))
+        if isinstance(node, ir.IRIndirectLoad):
+            # Prototype: the table's i64 entries are GPU addresses (MTLBuffer.gpuAddress
+            # plus the array's offset), read as an array of device pointers.
+            msl_type = _MSL_TYPE_MAP.get(node.dtype)
+            table = self._expr(node.table)
+            return (f"((device {msl_type} * const device *)({table}))"
+                    f"[{self._expr(node.box)}][{self._expr(node.index)}]")
         if isinstance(node, ir.IRConstant):
             return self._expr_constant(node)
         if isinstance(node, ir.IRName):

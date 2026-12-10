@@ -8,15 +8,17 @@ from tack.dataset import box_set as bs
 sys.path.insert(0, os.path.dirname(__file__))
 from table_study import rebuilt
 
-tack.set_default_device("cpu")
-tack.set_default_float(tack.f64)
+DEVICE = os.environ.get("TACK_CHECK_DEVICE", "cpu")
+FLOAT = tack.f32 if DEVICE == "metal" else tack.f64
+tack.set_default_device(DEVICE)
+tack.set_default_float(FLOAT)
 amr = td.amr_gaussian_pulse()
 print([n for n in next(iter(amr))[1].fields], amr.num_levels, sum(1 for _ in amr))
 box0 = next(iter(amr))[1]
 name = next(n for n, f in box0.fields.items() if isinstance(f.space, td.Constant))
 # a vector cell field too
 amr = amr.with_field("v", td.Field(td.Constant(amr.box_set([])),
-      tack.array(np.random.default_rng(1).random((amr.box_set([]).num_cells, 3)), tack.vec(3, tack.f64))))
+      tack.array(np.random.default_rng(1).random((amr.box_set([]).num_cells, 3)).astype(np.float32 if FLOAT is tack.f32 else np.float64), tack.vec(3, FLOAT))))
 
 def run(a):
     out = {}

@@ -538,12 +538,55 @@ class CompiledMetalKernel:
                     # Scalar: copied into the command buffer with the launch
                     encoder.setBytes_length_atIndex_(value, len(value), buf_idx)
                     buf_idx += 1
+            for buffers in _indirect.values():
+                encoder.useResources_count_usage_(buffers, len(buffers),
+                                                  Metal.MTLResourceUsageRead)
             encoder.dispatchThreads_threadsPerThreadgroup_(grid_size, group_size)
         finally:
             encoder.endEncoding()
         backend._launched()
         if shared:
             backend.synchronize()
+
+
+# -- prototype (study/box-set-table): buffers reached through tables of GPU addresses --
+
+#: Each live table's MTLBuffers: kernels reach them through addresses Metal cannot
+#: see, so they are declared resident. ``TACK_METAL_INDIRECT``: ``use`` (default)
+#: declares them on every launch (``useResources``); ``set`` holds them in a
+#: residency set added to the backend's queue once.
+_indirect = {}
+
+
+def declare_indirect(backend, buffers):
+    """Keep ``buffers`` (MTLBuffers) resident while the returned token lives."""
+    import os
+
+    token = type("_IndirectToken", (), {})()
+    key = id(token)
+    if os.environ.get("TACK_METAL_INDIRECT", "use") == "set":
+        desc = Metal.MTLResidencySetDescriptor.alloc().init()
+        desc.setInitialCapacity_(len(buffers))
+        rs, error = backend._device.newResidencySetWithDescriptor_error_(desc, None)
+        if rs is None:
+            raise RuntimeError(f"residency set: {error}")
+        for b in buffers:
+            rs.addAllocation_(b)
+        rs.commit()
+        rs.requestResidency()
+        backend._command_queue.addResidencySet_(rs)
+        queue = backend._command_queue
+
+        def release(rs=rs, queue=queue):
+            queue.removeResidencySet_(rs)
+            rs.endResidency()
+
+        weakref.finalize(token, release)
+        token._buffers = buffers
+    else:
+        _indirect[key] = list(buffers)
+        weakref.finalize(token, _indirect.pop, key, None)
+    return token
 
 
 def _compile_kernel(device, command_queue, ir_func: ir.IRFunction,
