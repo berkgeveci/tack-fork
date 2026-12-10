@@ -740,3 +740,27 @@ def test_a_box_set_keeps_its_joined_fields_while_the_boxes_hold_them():
     np.testing.assert_array_equal(
         amr.box_set(["c"]).ghosts.cells.numpy(),
         np.concatenate([b.ghosts.cells.numpy() for b in _boxes(amr)]))
+
+
+@pytest.mark.parametrize("views", [True, False])
+def test_a_kept_join_sees_writes_into_the_boxes_values(views):
+    """A write into a box's values in place (a solver updating its arrays each step) is
+    seen by the next box set: through the view, where the boxes' values are views of
+    one buffer; else by their revisions, the copy made again (Jeff Lee's repro on
+    #572: a hierarchy of separate arrays, threshold, a box's values filled with 7,
+    threshold again)."""
+    if views:
+        amr = hierarchy(3)
+    else:
+        levels = [[_with_vectors(image(lo, cells, h)) for lo, cells in level]
+                  for level, h in zip(SPECS[3], (1.0, 0.5, 0.25))]
+        amr = AMRDataSet(levels, [2, 2])
+        assert tack.arrays._joined_view([b.fields["c"].values for b in _boxes(amr)]) is None
+    td.threshold(amr, "c", -1e30, 1e30)
+    box = _boxes(amr)[1]
+    box.fields["c"].values.fill(7.0)
+    whole = td.threshold(amr, "c", 6.5, 7.5)
+    alone = sum(td.threshold(b, "c", 6.5, 7.5).num_cells for b in _boxes(amr))
+    assert whole.num_cells == alone > 0
+    kept = amr.box_set(["c"])
+    assert amr.box_set(["c"]).fields["c"].values is kept.fields["c"].values

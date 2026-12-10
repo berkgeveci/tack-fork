@@ -410,6 +410,22 @@ def _cleared(marks, bits):
     return out
 
 
+def _joined_and_stamp(values, given=None):
+    """``values`` (stored arrays) joined (``arrays._joined``), and what tells whether the
+    join is still theirs: None where it is a view of their buffer, which sees their
+    writes; else the revisions of the arrays they came from (``given``, ``values``
+    by default), which a write changes (``_unwritten``)."""
+    view = arrays._joined_view(values)
+    if view is not None:
+        return view, None
+    return tack.concat(values), tuple(arrays._revision(v) for v in (given or values))
+
+
+def _unwritten(stamp, given):
+    """Whether a join stamped ``stamp`` (``_joined_and_stamp``) still holds ``given``."""
+    return stamp is None or stamp == tuple(arrays._revision(v) for v in given)
+
+
 def box_set(amr, fields=None, level=None, level_field=False, refined=False):
     """``amr``'s boxes on this rank as one ``DataSet`` over a ``BoxSetTopology``: the
     cell and point fields ``fields`` (all by default), each box's values end to end,
@@ -421,8 +437,9 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
     ``level`` takes one level's boxes alone (a coarse level's refined cells still
     masked; with ``refined``, unmasked too, the cells and points a finer level
     covers taken as the level's own, to compare the coarse level with the finer
-    data: ``REFINEDCELL`` and ``REFINEDPOINT`` cleared in a copy of the marks). ``level_field`` adds a cell field ``level``, each cell's level (i32),
-    which filters carry to what they make: read from each cell's box, nothing stored a
+    data: ``REFINEDCELL`` and ``REFINEDPOINT`` cleared in a copy of the marks).
+    ``level_field`` adds a cell field ``level``, each cell's level (i32), which
+    filters carry to what they make: read from each cell's box, nothing stored a
     cell. Collective over the hierarchy's ranks the first time for each ``level``,
     when the set's topology is made and kept on the hierarchy."""
     from tack.dataset.dataset import DataSet, Field
@@ -465,12 +482,15 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
                 parts = [box.fields[name] for box in boxes]
             except KeyError:
                 raise KeyError(f"field {name!r} is not in every box") from None
-            # A field joined before, while every box holds the same field and values:
-            # checking that is a few ms, joining again a few tens (AMR-Wind's boxes).
+            # A field joined before, while every box holds the same field and values,
+            # and, where the join is a copy, none of them was written since (their
+            # revisions; a view of the boxes' buffer sees their writes): checking
+            # that is a few ms, joining again a few tens (AMR-Wind's boxes).
             kept = joined.get((level, name))
             if (kept is not None and len(kept[0]) == len(parts)
                     and all(a is b for a, b in zip(kept[0], parts))
-                    and all(f.values is v for f, v in zip(parts, kept[1]))):
+                    and all(f.values is v for f, v in zip(parts, kept[1]))
+                    and _unwritten(kept[4], [f.values for f in parts])):
                 kind, values = kept[2], kept[3]
                 space = parts[0].space
                 if isinstance(space, Values):
@@ -498,21 +518,25 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
                 target = Values(data, space.on)
             else:
                 target = Constant(data) if kind == "cells" else H1(data)
-            data.fields[name] = Field(target, arrays._joined(values), parts[0].unit)
+            together, stamp = _joined_and_stamp(values, [f.values for f in parts])
+            data.fields[name] = Field(target, together, parts[0].unit)
             joined[(level, name)] = (tuple(parts), tuple(f.values for f in parts), kind,
-                                     data.fields[name].values)
+                                     together, stamp)
         marks = [box.ghosts for box in boxes]
         kept = joined.get((level, None))
         if (kept is not None and len(kept[0]) == len(marks)
                 and all(a.cells is b and a.points is c
-                        for a, b, c in zip(marks, kept[0], kept[1]))):
+                        for a, b, c in zip(marks, kept[0], kept[1]))
+                and _unwritten(kept[4], [m.cells for m in marks])
+                and _unwritten(kept[5], [m.points for m in marks])):
             data.ghosts = Ghosts(cells=kept[2], points=kept[3])
         else:
-            data.ghosts = Ghosts(cells=arrays._joined([m.cells for m in marks]),
-                                 points=arrays._joined([m.points for m in marks]))
+            cells, cells_stamp = _joined_and_stamp([m.cells for m in marks])
+            points, points_stamp = _joined_and_stamp([m.points for m in marks])
+            data.ghosts = Ghosts(cells=cells, points=points)
             joined[(level, None)] = (tuple(m.cells for m in marks),
-                                     tuple(m.points for m in marks), data.ghosts.cells,
-                                     data.ghosts.points)
+                                     tuple(m.points for m in marks), cells, points,
+                                     cells_stamp, points_stamp)
         if refined:
             data.ghosts = Ghosts(cells=_cleared(data.ghosts.cells, Ghosts.REFINEDCELL),
                                  points=_cleared(data.ghosts.points, Ghosts.REFINEDPOINT))
