@@ -973,12 +973,9 @@ def gradients(data, field, at="cells", level=None):
                     "gradients at the points of an AMRDataSet take point data (order-1 H1)")
             from tack.dataset.algorithms._amr_point_gradients import point_gradients
 
+            # One level: only its boxes' points computed, neighbours read in the whole.
             whole = amr.box_set([field]) if level is not None else data
-            values = point_gradients(amr, whole, _field(whole, field).values)
-            if level is not None and data.num_points:
-                first = next(k for k, (lv, _) in enumerate(amr) if lv == level)
-                start = int(whole.topology.point_start.numpy()[first])
-                values = values[start:start + data.num_points]
+            values = point_gradients(amr, whole, _field(whole, field).values, level)
             unit = units.derived(units.delta(source.unit), (data.unit, -1))
             return Field(Values(data, "points"), values, unit)
     elif level is not None:

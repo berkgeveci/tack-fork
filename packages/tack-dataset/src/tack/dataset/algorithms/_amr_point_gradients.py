@@ -26,7 +26,7 @@ box faces across them (``_FacePoints``)."""
 
 import tack
 from tack import arrays
-from tack.dataset.algorithms._amr_faces import _FacePoints, face_tables, halo_of
+from tack.dataset.algorithms._amr_faces import _FacePoints, face_tables, halo_of, level_grids
 from tack.dataset.algorithms.gradients import _HEXAHEDRON_NEXT, _HEXAHEDRON_SIGN, _edges_frame
 
 __all__ = ["point_gradients"]
@@ -183,14 +183,15 @@ def _place(rows, k, out):
         out[i][3 * k + 2] = g[2]
 
 
-def _of(amr, data, tables, kind, values, width):
+def _of(amr, data, tables, kind, values, width, level):
     from tack.dataset.algorithms.project import _GridPoints
 
     halo, _ = halo_of(amr, tables, data, values, "points")
     with data.device:
-        out = tack.empty((data.num_points,), tack.vec(width, data.dtype))
-        if data.num_points:
-            for grid in data.topology.point_grids():
+        grids, count = level_grids(data, level)
+        out = tack.empty((count,), tack.vec(width, data.dtype))
+        if count:
+            for grid in grids:
                 points = _GridPoints(*grid)
                 _box_gradients(kind, points, tables.cells, tables.global_of, values, halo,
                                out)
@@ -201,25 +202,28 @@ def _of(amr, data, tables, kind, values, width):
     return out
 
 
-def point_gradients(amr, data, values):
+def point_gradients(amr, data, values, level=None):
     """The gradients at the box set ``data``'s points (of the whole 3D hierarchy
     ``amr``) of its point ``values`` -- scalar, or vectors of ``k`` components (``3k``
     values a point, row by row) -- across box faces within each level (the module's
-    docstring); collective over the hierarchy's ranks (the halo's exchange)."""
+    docstring); with ``level``, that level's points alone, only its boxes' points
+    computed (``level_grids``). Collective over the hierarchy's ranks (the halo's
+    exchange)."""
     tables = face_tables(amr, data)
     values = arrays.materialize(values)
     width = arrays.width_of(values)
     if not width:
-        return _of(amr, data, tables, _Scalar(), values, 3)
+        return _of(amr, data, tables, _Scalar(), values, 3, level)
     if width == 3:
-        return _of(amr, data, tables, _Rows(), values, 9)
+        return _of(amr, data, tables, _Rows(), values, 9, level)
     with data.device:
-        out = tack.empty((data.num_points,), tack.vec(3 * width, data.dtype))
+        count = level_grids(data, level)[1]
+        out = tack.empty((count,), tack.vec(3 * width, data.dtype))
         for k in range(width):
             part = tack.empty((arrays.size_of(values),), arrays.dtype_of(values))
             if part.shape[0]:
                 _component(values, k, part)
-            rows = _of(amr, data, tables, _Scalar(), part, 3)
-            if data.num_points:
+            rows = _of(amr, data, tables, _Scalar(), part, 3, level)
+            if count:
                 _place(rows, k, out)
     return out
