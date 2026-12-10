@@ -303,6 +303,41 @@ def _cell_means_at_points(grid, values, out):
         out[grid.point_start[g] + p[0] + grid.nx * (p[1] + grid.ny * k)] = total / n
 
 
+@tack.kernel
+def _cell_means_at_points_by_box(grid, values, out):
+    # _cell_means_at_points reading each cell in its box by (i, j, k) (prototype:
+    # a box set's table of per-box arrays, values.get_box_cell).
+    for p in grid:
+        g = grid.grids[p[2] // grid.nz]
+        k = p[2] % grid.nz
+        total = values.get_box_cell(g, [0, 0, 0]) * 0
+        n = 0
+        for dk in range(2):
+            ck = k - 1 + dk
+            if ck >= 0 and ck < grid.cz:
+                for dj in range(2):
+                    cj = p[1] - 1 + dj
+                    if cj >= 0 and cj < grid.cy:
+                        for di in range(2):
+                            ci = p[0] - 1 + di
+                            if ci >= 0 and ci < grid.cx:
+                                v = values.get_box_cell(g, [ci, cj, ck])
+                                if n == 0:
+                                    total = v
+                                else:
+                                    total += v
+                                n += 1
+        out[grid.point_start[g] + p[0] + grid.nx * (p[1] + grid.ny * k)] = total / n
+
+
+def _means_kernel(values):
+    """The cell-means kernel for ``values``: by box where they read that way."""
+    from tack.dataset.box_set import _BY_BOX
+
+    return (_cell_means_at_points_by_box if _BY_BOX and hasattr(values, "get_box_cell")
+            else _cell_means_at_points)
+
+
 def _onto_points(data, field, values):
     """Order-1 H1: each point the mean of what the cells around it give it -- their
     corner values -- summed in a fixed order through the point links. Cell values on
@@ -316,7 +351,7 @@ def _onto_points(data, field, values):
         out = _like(values, data.num_points)
         cells = materialize(field.values)
         for grid in grids():
-            _cell_means_at_points(_GridPoints(*grid), cells, out)
+            _means_kernel(cells)(_GridPoints(*grid), cells, out)
         return out
     groups = topology.groups() if isinstance(topology, UnstructuredTopology) else ()
     if (len(groups) == 1 and isinstance(field.space, Constant) and groups[0].count

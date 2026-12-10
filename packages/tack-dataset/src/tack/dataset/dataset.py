@@ -198,6 +198,13 @@ def _space_parts(field, group, space_mixin=None, corners_only=False):
         raise TypeError(f"{space!r} is read cell by cell: on faces, take its traces "
                         "(tack.dataset.traces)")
     mixins = [space_mixin or space.mixin_for(group.keys.get(space), group.shape)]
+    from tack.dataset.box_set import _BY_BOX
+    from tack.dataset.spaces import Constant
+
+    if (_BY_BOX and not space_mixin and isinstance(space, Constant)
+            and hasattr(group.kind, "cell_index") and hasattr(storage, "get_box_cell")):
+        if mixins[0] is views._ConstantField:      # prototype: box-aware cell reads
+            mixins[0] = views._BoxConstantField
     if isinstance(space, H1):
         # A grid's coordinates read a corner by (i, j, k) when their axes are
         # the topology's; a grid with a size of 1 before another axis has its

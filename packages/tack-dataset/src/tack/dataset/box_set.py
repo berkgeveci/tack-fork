@@ -141,6 +141,11 @@ class _BoxSetHexahedra:
         a, b, d = self._corner(j)
         return [c[0] + a, c[1] + b, c[2] % self.cz + d]
 
+    @tack.func
+    def cell_index(self, c):
+        """Cell ``c``'s (i, j, k) in its box (prototype: box-aware cell reads)."""
+        return [c[0], c[1], c[2] % self.cz]
+
 
 #: log2 of the fewest points in a bucket of ``_BoxSetPoints``' table: a box set of
 #: boxes smaller than that steps through several boxes a lookup, rather than have a
@@ -242,6 +247,9 @@ def _buckets(starts, shift):
 #: buffer) is read in place through a table of their addresses
 #: (``tack.indirect_load``), instead of joined by a copy.
 _TABLES = os.environ.get("TACK_BOX_SET_TABLES", "") == "1"
+#: Prototype switch: filters read a table's cells by their box and (i, j, k) where
+#: they can (``get_box_cell``), else by global id through the buckets.
+_BY_BOX = os.environ.get("TACK_TABLES_BY_BOX", "1") == "1"
 
 
 @tack.func
@@ -260,9 +268,9 @@ class _TableScalars(_Implicit):
 
     _READ_IN_PLACE = True
 
-    def __init__(self, table, like, starts, first, shift, keep, count, dtype):
+    def __init__(self, table, like, starts, first, shift, dims, keep, count, dtype):
         self.table, self.like, self.starts, self.first = table, like, starts, first
-        self.shift = shift
+        self.shift, self.dims = shift, dims
         self._keep = keep
         _metadata(self, count, None, dtype)
 
@@ -271,6 +279,10 @@ class _TableScalars(_Implicit):
         b = _box_of(self.first, self.starts, self.shift, e)
         return tack.indirect_load(self.table, b, e - self.starts[b], self.like)
 
+    @tack.func
+    def get_box_cell(self, b, at):
+        return tack.indirect_load(self.table, b, _box_at(self.dims, b, at), self.like)
+
 
 @tack.device_class
 class _TableVec3(_Implicit):
@@ -278,19 +290,40 @@ class _TableVec3(_Implicit):
 
     _READ_IN_PLACE = True
 
-    def __init__(self, table, like, starts, first, shift, keep, count, dtype):
+    def __init__(self, table, like, starts, first, shift, dims, keep, count, dtype):
         self.table, self.like, self.starts, self.first = table, like, starts, first
-        self.shift = shift
+        self.shift, self.dims = shift, dims
         self._keep = keep
         _metadata(self, count, 3, dtype)
 
     @tack.func
     def get(self, e):
         b = _box_of(self.first, self.starts, self.shift, e)
-        at = 3 * (e - self.starts[b])
-        return tack.vec3(tack.indirect_load(self.table, b, at, self.like),
-                         tack.indirect_load(self.table, b, at + 1, self.like),
-                         tack.indirect_load(self.table, b, at + 2, self.like))
+        return _load3(self.table, b, 3 * (e - self.starts[b]), self.like)
+
+    @tack.func
+    def get_box_cell(self, b, at):
+        return _load3(self.table, b, 3 * _box_at(self.dims, b, at), self.like)
+
+
+@tack.func
+def _load3(table, b, at, like):
+    return tack.vec3(tack.indirect_load(table, b, at, like),
+                     tack.indirect_load(table, b, at + 1, like),
+                     tack.indirect_load(table, b, at + 2, like))
+
+
+@tack.func
+def _box_at(dims, b, at):
+    """Cell ``at`` = (i, j, k) of box ``b`` in its own array, x fastest."""
+    return at[0] + dims[3 * b] * (at[1] + dims[3 * b + 1] * at[2])
+
+
+@tack.func
+def _fab_ijk(dims, g, b, at):
+    """Cell ``at`` = (i, j, k) of box ``b`` in its array grown by ``g`` ghost layers."""
+    return (((at[2] + g) * (dims[3 * b + 1] + 2 * g) + (at[1] + g))
+            * (dims[3 * b] + 2 * g) + (at[0] + g))
 
 
 @tack.func
@@ -326,6 +359,11 @@ class _TableFabScalars(_Implicit):
                                   _fab_at(self.dims, self.g, b, e - self.starts[b]),
                                   self.like)
 
+    @tack.func
+    def get_box_cell(self, b, at):
+        return tack.indirect_load(self.table, b, _fab_ijk(self.dims, self.g, b, at),
+                                  self.like)
+
 
 @tack.device_class
 class _TableFabVec3(_Implicit):
@@ -342,10 +380,12 @@ class _TableFabVec3(_Implicit):
     @tack.func
     def get(self, e):
         b = _box_of(self.first, self.starts, self.shift, e)
-        at = 3 * _fab_at(self.dims, self.g, b, e - self.starts[b])
-        return tack.vec3(tack.indirect_load(self.table, b, at, self.like),
-                         tack.indirect_load(self.table, b, at + 1, self.like),
-                         tack.indirect_load(self.table, b, at + 2, self.like))
+        return _load3(self.table, b, 3 * _fab_at(self.dims, self.g, b, e - self.starts[b]),
+                      self.like)
+
+    @tack.func
+    def get_box_cell(self, b, at):
+        return _load3(self.table, b, 3 * _fab_ijk(self.dims, self.g, b, at), self.like)
 
 
 @tack.device_class
@@ -384,7 +424,7 @@ def _host_address(values):
     return data.ctypes.data
 
 
-def _table_of(values):
+def _table_of(values, box_cells):
     """The boxes' values ``values`` read in place through a table of addresses (a
     ``_Table...`` implicit array), or None where they are not separate CPU arrays
     of one type, or ``_FabCells`` of them."""
@@ -414,7 +454,8 @@ def _table_of(values):
         cls = _TableFabVec3 if width == 3 else _TableFabScalars
         return cls(*args, tack.array(dims, tack.i64), g, list(stored), count, dtype)
     cls = _TableVec3 if width == 3 else _TableScalars
-    return cls(*args, list(stored), count, dtype)
+    dims = tack.array(np.asarray(box_cells, np.int64).reshape(-1, 3).ravel(), tack.i64)
+    return cls(*args, dims, list(stored), count, dtype)
 
 
 class BoxSetTopology(_Topology):
@@ -702,7 +743,7 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
                     f"is in {type(parts[0].space).__name__}")
             table = None
             if _TABLES and arrays._joined_view([f.values for f in parts]) is None:
-                table = _table_of([f.values for f in parts])
+                table = _table_of([f.values for f in parts], topology.box_cells)
             values = ([f.values for f in parts] if table is not None else
                       [arrays.materialize(f.values) for f in parts])
             if any(_kind(f) != kind or str(f.unit) != str(parts[0].unit)

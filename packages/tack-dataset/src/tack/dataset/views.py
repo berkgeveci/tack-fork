@@ -1431,6 +1431,32 @@ class _ArrayBoxStorage(_ArrayStorage):
         return self.array.get_box_ijk(b, at)
 
 
+class _ArrayBoxCellStorage(_ArrayStorage):
+    """An implicit array of many grids' cells that also reads cell ``(i, j, k)`` of
+    grid ``b`` (prototype: a box set's table of per-box arrays)."""
+
+    @tack.func
+    def get_box_cell(self, b, at):
+        return self.array.get_box_cell(b, at)
+
+
+class _BoxCellValue:
+    """Cell values read in the cell's box by its (i, j, k), with no search for the
+    box (prototype, before ``_CellValue``)."""
+
+    @tack.func
+    def dof(self, i, j):
+        return self.get_box_cell(self.point_box(i), self.cell_index(i))
+
+    @tack.func
+    def value(self, i, pc):
+        return self.get_box_cell(self.point_box(i), self.cell_index(i))
+
+    @tack.func
+    def corner_value(self, i, j):
+        return self.get_box_cell(self.point_box(i), self.cell_index(i))
+
+
 # ── Addressing: which value a point is ──────────────────────────────
 
 
@@ -3821,6 +3847,10 @@ class _ConstantField(_CellValue):
         return self.parametric_center()
 
 
+class _BoxConstantField(_BoxCellValue, _ConstantField):
+    """``_ConstantField`` reading each cell in its box (prototype)."""
+
+
 class _PolyhedralPointField:
     """Point data (H1, order 1) in a polyhedron: linear on its sub-tetrahedra
     (``_PolyhedralLocation``), whose cell and face points take the means of the
@@ -4605,6 +4635,7 @@ def storage(values):
 
     if isinstance(values, _Implicit):
         mixin = (_ArrayBoxStorage if hasattr(values, "get_box_ijk")
+                 else _ArrayBoxCellStorage if hasattr(values, "get_box_cell")
                  else _ArrayIJKStorage if hasattr(values, "get_ijk") else _ArrayStorage)
         return mixin, {"array": values}
     if isinstance(values, _DeviceArray):

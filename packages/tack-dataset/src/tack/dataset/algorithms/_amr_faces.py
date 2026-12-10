@@ -433,7 +433,7 @@ def face_means(amr, data, values, level=None):
     ``level``, that level's points alone, only its boxes' points computed (the
     values read are the whole's). Collective over the hierarchy's ranks (the halo's
     exchange)."""
-    from tack.dataset.algorithms.project import _cell_means_at_points, _GridPoints
+    from tack.dataset.algorithms.project import _GridPoints, _means_kernel
 
     tables = face_tables(amr, data)
     values = arrays.materialize(values)
@@ -447,7 +447,7 @@ def face_means(amr, data, values, level=None):
             # boxes up (AMR-Wind on Metal: 1.8 s in one pass, 0.48 s in two).
             for grid in grids:
                 points = _GridPoints(*grid)
-                _cell_means_at_points(points, values, out)
+                _means_kernel(values)(points, values, out)
                 faces = _FacePoints(points)
                 if faces.total:
                     _means_across_faces(faces, tables.cells, tables.global_of, values,
