@@ -795,3 +795,62 @@ def test_tetrahedralize_mask_and_subdivide_of_a_hierarchy(d):
         ours, theirs = f(amr, 3, fields=["c"]), f(data, 3, fields=["c"])
         assert ours.num_cells == theirs.num_cells > 0
         np.testing.assert_array_equal(ours.positions(), theirs.positions())
+
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_integrate_of_a_hierarchy_counts_each_region_once(d):
+    """``integrate`` of a hierarchy over its box set leaves refined cells out, as the
+    box set masks them: each region counted once, at its finest level, so the
+    measure is the root domain's; the same as the boxes integrated as pieces; by
+    level too."""
+    from tack.dataset.box_set import FILTERS
+
+    assert "integrate" in FILTERS
+    amr = hierarchy(d)
+    ours = td.integrate(amr, ["c", "p", "v"])
+    theirs = td.integrate(td.PartitionedDataSet(_boxes(amr)), ["c", "p", "v"])
+    root = amr.levels[0]
+    spans = [b.topology.point_dims for b in root]
+    assert ours.measure == pytest.approx(sum(np.prod(np.asarray(s) - 1) for s in spans))
+    assert ours.measure == pytest.approx(theirs.measure, rel=1e-12)
+    for name in ("c", "p", "v"):
+        np.testing.assert_allclose(ours.values[name], theirs.values[name], rtol=1e-5)
+    for level in range(amr.num_levels):
+        mine = td.integrate(amr, ["c"], level=level)
+        alone = td.integrate(td.PartitionedDataSet([b for lv, b in amr if lv == level]), ["c"])
+        assert mine.measure == pytest.approx(alone.measure, rel=1e-12)
+        np.testing.assert_allclose(mine.values["c"], alone.values["c"], rtol=1e-5)
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_extract_filters_of_a_hierarchy(d):
+    """``extract_geometry`` and ``extract_points`` of a hierarchy, over its box set,
+    give what each box gives (refined cells left out), up to order; ``extract_cells``
+    takes the box set's cell ids. Each is on ``FILTERS``."""
+    from tack.dataset.box_set import FILTERS
+
+    amr = hierarchy(d)
+    boxes = _boxes(amr)
+    sphere = td.implicit.Sphere((2.0, 2.0, 0.5), 1.8)
+    for name in ("extract_cells", "extract_points", "extract_geometry"):
+        assert name in FILTERS
+    for run in (lambda x, **k: td.extract_geometry(x, sphere, fields=["c"], **k),
+                lambda x, **k: td.extract_geometry(x, sphere, boundary=True, fields=["c"], **k)):
+        whole = run(amr)
+        parts = [run(b) for b in boxes]
+        assert whole.num_cells == sum(p.num_cells for p in parts) > 0
+        assert _cells_by_corners(whole, ["c"]) == _appended_cells(parts, ["c"])
+    whole = td.extract_points(amr, sphere, fields=["p"])
+    parts = [td.extract_points(b, sphere, fields=["p"]) for b in boxes]
+    assert whole.num_points == sum(p.num_points for p in parts) > 0
+    np.testing.assert_array_equal(
+        np.sort(whole.fields["p"].values.numpy()),
+        np.sort(np.concatenate([p.fields["p"].values.numpy() for p in parts])))
+    data = amr.box_set(["c"])
+    ids = np.arange(0, data.num_cells, 7)
+    ours = td.extract_cells(amr, ids, fields=["c"], level_field=True)
+    theirs = td.extract_cells(data, ids, fields=["c"])
+    assert ours.num_cells == theirs.num_cells > 0
+    np.testing.assert_array_equal(ours.fields["c"].values.numpy(),
+                                  theirs.fields["c"].values.numpy())

@@ -129,6 +129,17 @@ def main():
                 piece = cut(amr)
                 piece = piece if hasattr(piece, "num_cells") else next(iter(piece))
                 assert comm.allreduce(piece.num_cells) == cut(alone).num_cells, (d, deal)
+            # integrate: every rank's sums added, one process's; extract_geometry's
+            # cells, every rank's together.
+            ours, theirs = td.integrate(amr, ["c", "p"]), td.integrate(alone, ["c", "p"])
+            assert abs(ours.measure - theirs.measure) <= 1e-9 * theirs.measure, (d, deal)
+            for name in ("c", "p"):
+                assert np.allclose(ours.values[name], theirs.values[name], rtol=1e-5)
+            sphere = td.implicit.Sphere((2.0, 2.0, 0.5), 1.8)
+            piece = td.extract_geometry(amr, sphere, fields=[])
+            piece = piece if hasattr(piece, "num_cells") else next(iter(piece))
+            assert (comm.allreduce(piece.num_cells)
+                    == td.extract_geometry(alone, sphere, fields=[]).num_cells), (d, deal)
             total = comm.allreduce(mine.num_cells)
             assert total == expected, (d, deal, total, expected)
             if comm.rank == 0:

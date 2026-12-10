@@ -151,9 +151,12 @@ what it gives box by box:
   `implicit_values`, `point_elevation`, `values_at_centers`, `cell_centers`,
   `cell_geometry`, `cell_quality`, `project`, `gradients`, `flow_quantities`.
   Each gives a field on the box set, which `amr.with_field` puts on the boxes.
+- **Integrals:** `integrate`, each region counted once, at its finest level (the
+  box set masks refined cells); over MPI ranks the ranks' sums added.
 - **New geometry:** `threshold`, `contour`, `slice`, `slice_plane`, `clip`,
-  `isovolume`, `extract_surface`, `tetrahedralize`, `subdivide`, `mask`,
-  `mask_points`. Each gives one dataset (one a rank over MPI), with each cell's
+  `isovolume`, `extract_surface`, `extract_geometry`, `extract_points`,
+  `extract_cells` (by the box set's cell ids), `tetrahedralize`, `subdivide`,
+  `mask`, `mask_points`. Each gives one dataset (one a rank over MPI), with each cell's
   level on request (`level_field=True`).
   - `extract_surface` of a 3D hierarchy is its boundary: the faces whose cell
     beyond is in no box of their level or a coarser one, not those between sibling
