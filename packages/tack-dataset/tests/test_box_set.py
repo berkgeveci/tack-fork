@@ -170,6 +170,7 @@ def test_a_field_of_the_box_set_goes_back_onto_the_boxes(d):
                                       td.magnitude(before, "v").values.numpy())
         assert root(after.fields["speed"].values) is root(speed.values)  # a view, no copy
         assert after.topology is before.topology and after.ghosts is before.ghosts
+        assert after.sets is not before.sets and dict(after.sets) == dict(before.sets)
     np.testing.assert_array_equal(out.box_set().fields["speed"].values.numpy(),
                                   speed.values.numpy())
     # Cell fields too, and a field from another hierarchy's box set is refused.
@@ -215,3 +216,31 @@ def test_the_point_buckets_are_as_large_as_the_smallest_box():
     amr = hierarchy(3)
     data = amr.box_set()
     assert data.geometry.values.shift == 4
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_a_level_with_its_refined_cells(d):
+    """``box_set(level=k, refined=True)`` takes the level's cells a finer level covers
+    as its own, to compare the coarse level with the finer data: every cell of the
+    level is visible, its marks a copy without the refined bits, the hierarchy's
+    unchanged. It takes one level."""
+    from tack.dataset.ghosts import Ghosts
+
+    amr = hierarchy(d)
+    before = amr.box_set().ghosts.cells.numpy().copy()
+    for level in range(amr.num_levels):
+        boxes = [b for lv, b in amr if lv == level]
+        data = amr.box_set(level=level, refined=True)
+        cells = data.ghosts.cells.numpy()
+        points = data.ghosts.points.numpy()
+        assert not (cells & Ghosts.REFINEDCELL).any()
+        assert not (points & Ghosts.REFINEDPOINT).any()
+        masked = amr.box_set(level=level).ghosts.cells.numpy()
+        np.testing.assert_array_equal(cells, masked & ~np.uint8(Ghosts.REFINEDCELL))
+        kept = td.threshold(data, "c", -1e30, 1e30)
+        assert kept.num_cells == sum(b.num_cells for b in boxes)
+        if level < amr.num_levels - 1:
+            assert (masked & Ghosts.REFINEDCELL).any()
+    np.testing.assert_array_equal(amr.box_set().ghosts.cells.numpy(), before)
+    with pytest.raises(ValueError, match="one level"):
+        amr.box_set(refined=True)

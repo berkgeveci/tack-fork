@@ -377,7 +377,23 @@ def _parts(amr, level=None):
     return kept[level]
 
 
-def box_set(amr, fields=None, level=None, level_field=False):
+@tack.kernel
+def _without_bits(marks, keep, out):
+    for i in range(marks.shape[0]):
+        out[i] = marks[i] & keep
+
+
+def _cleared(marks, bits):
+    """``marks`` (u8) without ``bits``: a new array, or ``marks`` itself if None."""
+    if marks is None:
+        return None
+    out = tack.empty((arrays.size_of(marks),), tack.u8)
+    if arrays.size_of(marks):
+        _without_bits(arrays.materialize(marks), 255 & ~int(bits), out)
+    return out
+
+
+def box_set(amr, fields=None, level=None, level_field=False, refined=False):
     """``amr``'s boxes on this rank as one ``DataSet`` over a ``BoxSetTopology``: the
     cell and point fields ``fields`` (all by default), each box's values end to end,
     and the boxes' marks, refined and hidden cells masked as in each box. Positions are
@@ -386,7 +402,9 @@ def box_set(amr, fields=None, level=None, level_field=False):
     type, width and unit.
 
     ``level`` takes one level's boxes alone (a coarse level's refined cells still
-    masked). ``level_field`` adds a cell field ``level``, each cell's level (i32),
+    masked; with ``refined``, unmasked too, the cells and points a finer level
+    covers taken as the level's own, to compare the coarse level with the finer
+    data: ``REFINEDCELL`` and ``REFINEDPOINT`` cleared in a copy of the marks). ``level_field`` adds a cell field ``level``, each cell's level (i32),
     which filters carry to what they make: read from each cell's box, nothing stored a
     cell. Collective over the hierarchy's ranks the first time for each ``level``,
     when the set's topology is made and kept on the hierarchy."""
@@ -394,6 +412,9 @@ def box_set(amr, fields=None, level=None, level_field=False):
     from tack.dataset.ghosts import Ghosts
     from tack.dataset.spaces import H1, Constant, Values
 
+    if refined and level is None:
+        raise ValueError("refined takes one level's boxes (level=): over every level, "
+                         "the finer levels' cells would count each region again")
     topology, positions, frame, dtype, device, schema = _parts(amr, level)
     boxes = [box for lv, box in amr if level is None or lv == level]
     with device:
@@ -443,6 +464,9 @@ def box_set(amr, fields=None, level=None, level_field=False):
             data.fields[name] = Field(target, arrays._joined(values), parts[0].unit)
         data.ghosts = Ghosts(cells=arrays._joined([box.ghosts.cells for box in boxes]),
                              points=arrays._joined([box.ghosts.points for box in boxes]))
+        if refined:
+            data.ghosts = Ghosts(cells=_cleared(data.ghosts.cells, Ghosts.REFINEDCELL),
+                                 points=_cleared(data.ghosts.points, Ghosts.REFINEDPOINT))
         if level_field:
             if "level" in data.fields:
                 raise ValueError("level_field adds a cell field 'level', which the boxes "

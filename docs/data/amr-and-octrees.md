@@ -171,6 +171,15 @@ surface = td.threshold(amr, "density", 0.5, 2.0, level_field=True)
 finest = td.threshold(amr, "density", 0.5, 2.0, level=amr.num_levels - 1)
 ```
 
+To compare a coarse level with the finer data, `amr.box_set(level=k,
+refined=True)` takes the level's boxes with the cells a finer level covers
+unmasked, as the level's own; any filter runs over it as over a dataset:
+
+```python
+coarse = td.threshold(amr.box_set(["density"], level=0, refined=True),
+                      "density", 0.5, 2.0)
+```
+
 Over MPI ranks, a rank's box set holds its own boxes; `threshold` gives a
 `PartitionedDataSet` of one dataset a rank.
 

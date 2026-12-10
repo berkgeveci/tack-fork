@@ -154,17 +154,18 @@ class AMRDataSet:
         counts = [len(self._boxes[level]) for level in range(self.num_levels)]
         return f"AMRDataSet({self.num_levels} levels, boxes {counts})"
 
-    def box_set(self, fields=None, level=None, level_field=False):
+    def box_set(self, fields=None, level=None, level_field=False, refined=False):
         """This rank's boxes as one ``DataSet`` (``tack.dataset.box_set``): every box's
         cells and points end to end, the fields ``fields`` (all by default) and marks
-        joined, refined and hidden cells masked; one ``level``'s boxes alone, and with
-        ``level_field`` each cell's level as a cell field ``level``. Image boxes of 2
+        joined, refined and hidden cells masked; one ``level``'s boxes alone (with
+        ``refined``, its refined cells too, unmasked), and with ``level_field`` each
+        cell's level as a cell field ``level``. Image boxes of 2
         or 3 dimensions on one device. The filters that take a hierarchy
         (``box_set.FILTERS``) run over it; any filter runs over it as over a dataset,
         and ``with_field`` puts a field of it back on the boxes."""
         from tack.dataset.box_set import box_set
 
-        return box_set(self, fields, level, level_field)
+        return box_set(self, fields, level, level_field, refined)
 
     def with_field(self, name, field):
         """This hierarchy with ``field`` added to every box as ``name``: a field on its
@@ -174,6 +175,7 @@ class AMRDataSet:
         shared."""
         from tack.dataset.box_set import _parts
         from tack.dataset.dataset import DataSet, Field
+        from tack.dataset.sets import Sets
         from tack.dataset.spaces import H1, Constant, Values
 
         topology = _parts(self)[0]
@@ -208,7 +210,8 @@ class AMRDataSet:
             made = DataSet._assembled(box.topology, box.geometry, [*kept, (name, share)],
                                       box.ghosts, box.global_ids, box.origin, box.time,
                                       box.time_unit)
-            made._sets = box._sets
+            # A copy: a set added to the new box is not on the old one.
+            made._sets = Sets(box.topology, box._sets)
             levels[level].append(made)
         out = AMRDataSet.__new__(AMRDataSet)
         out.__dict__.update({k: v for k, v in self.__dict__.items()
