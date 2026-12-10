@@ -20,10 +20,23 @@ def _flag_ids(ids, flags):
 
 
 @on_inputs_device
-def extract_cells(data, cells, fields=None):
+def extract_cells(data, cells, fields=None, level=None, level_field=False):
     """The cells with the given ids (a host array, an integer field, or a cell
     ``Set`` or its name in ``data.sets``), with only the points they use; cells
-    keep their order, not the order given."""
+    keep their order, not the order given.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one ``level``'s):
+    ``cells`` are the box set's cell ids, its boxes' cells end to end; one dataset (one a rank over MPI), each cell's level on request
+    (``level_field=True``).
+    """
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        from tack.dataset.algorithms.contour import _of_hierarchy
+
+        return _of_hierarchy(extract_cells, data, None, (cells,), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
     from tack.dataset.sets import Set
 
     if isinstance(cells, str):

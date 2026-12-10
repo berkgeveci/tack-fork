@@ -14,11 +14,25 @@ __all__ = ['extract_geometry']
 
 
 @on_inputs_device
-def extract_geometry(data, function, inside=True, boundary=False, fields=None):
+def extract_geometry(data, function, inside=True, boundary=False, fields=None, level=None,
+                     level_field=False):
     """The whole cells inside ``function``'s region (all their points at or below zero),
     or, with ``inside=False``, outside it (all above); with ``boundary``, also the
     cells it cuts (some point on the kept side). Cells are not split -- that is
-    clip. Points are compacted and fields carried, as by ``threshold``."""
+    clip. Points are compacted and fields carried, as by ``threshold``.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one ``level``'s): the
+    boxes' cells, refined cells left out, as each box gives them; one dataset (one a rank over MPI), each cell's level on request
+    (``level_field=True``).
+    """
+    from tack.dataset.amr import AMRDataSet
+
+    if isinstance(data, AMRDataSet):
+        from tack.dataset.algorithms.contour import _of_hierarchy
+
+        return _of_hierarchy(extract_geometry, data, None, (function, inside, boundary), fields, level, level_field)
+    if level is not None or level_field:
+        raise ValueError("level and level_field are for an AMRDataSet")
 
     values = implicit_values(data, function)
     if inside:

@@ -941,7 +941,7 @@ def _piece(data, names):
 
 
 @on_inputs_device
-def integrate(data, fields=None):
+def integrate(data, fields=None, level=None):
     """The measure of ``data`` -- its cells' total volume, area or length -- and the
     integral over it of each of ``fields`` (names; a mapping of names to field
     arguments, each integral under its name; by default every field with a basis
@@ -961,9 +961,29 @@ def integrate(data, fields=None):
     their pieces (sub-tetrahedra, triangles, segments), exactly. Only the cells of the mesh's dimension count, as in VTK: a volume's
     integrals leave out its surfaces, lines and vertices. Only owned cells count
     (ghost marks), and a ``PartitionedDataSet`` sums its pieces over every rank, in
-    the pieces' order."""
+    the pieces' order.
+
+    Of an ``AMRDataSet``, over its box set (``amr.box_set()``, or one ``level``'s): its
+    refined cells left out, as the box set masks them, so each region is integrated
+    once, at its finest level; over MPI ranks the ranks' sums added, as a
+    ``PartitionedDataSet``'s pieces' are. Fields by name.
+    """
     from tack.dataset.algorithms._common import _measure_unit
+    from tack.dataset.amr import AMRDataSet
     from tack.dataset.partitioned import PartitionedDataSet, agree
+
+    if isinstance(data, AMRDataSet):
+        if fields is None or is_field_key(fields):
+            names = None if fields is None else [fields]
+        elif hasattr(fields, "items"):
+            names = list(fields.values())
+        else:
+            names = list(fields)
+        if names is not None and not all(isinstance(n, str) for n in names):
+            raise TypeError("integrate of an AMRDataSet takes its fields by name")
+        return integrate(PartitionedDataSet([data.box_set(names, level)], data.world), fields)
+    if level is not None:
+        raise ValueError("level is for an AMRDataSet")
 
     if isinstance(data, PartitionedDataSet):
         from tack.dataset.algorithms.statistics import _over_pieces
