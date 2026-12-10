@@ -437,8 +437,131 @@ def _on_boundary(data, fields):
     return _keep_traces(data, out, maps["cells"].ids, maps["points"].ids, fields)
 
 
+#: The cell field a hierarchy's box set carries to its boxes' faces: each face's
+#: cell, a box set cell id (``_hierarchy_boundary``).
+_CELL = "__tack_box_set_cell"
+
+
+@tack.kernel
+def _boundary_faces(offsets, connectivity, positions, cell, cell_start, box_cells, origin,
+                    spacing, global_of, ratios, table, marks, hidden, nboxes, keep):
+    # Face f of the boxes' surfaces is on the hierarchy's boundary where the cell
+    # beyond it, its cell's neighbour across it, is in no box of the cell's level or a
+    # coarser one -- or is hidden in the cell's own box. Its side is found from where
+    # its points' centre lies from its cell's centre.
+    for f in range(keep.shape[0]):
+        c = cell[f]
+        low = c - c
+        high = c - c + nboxes
+        while high - low > 1:                     # the box: the last start <= c
+            mid = (low + high) // 2
+            if cell_start[mid] <= c:
+                low = mid
+            else:
+                high = mid
+        b = low
+        local = c - cell_start[b]
+        cx = box_cells[3 * b]
+        cy = box_cells[3 * b + 1]
+        cz = box_cells[3 * b + 2]
+        i = local % cx
+        j = (local // cx) % cy
+        k = local // (cx * cy)
+        first = offsets[f]
+        count = offsets[f + 1] - first
+        centre = positions[connectivity[first]]
+        for n in range(1, count):
+            centre = centre + positions[connectivity[first + n]]
+        centre = centre / count
+        d0 = (centre[0] - origin[3 * b]) / spacing[3 * b] - (i + 0.5)
+        d1 = (centre[1] - origin[3 * b + 1]) / spacing[3 * b + 1] - (j + 0.5)
+        d2 = (centre[2] - origin[3 * b + 2]) / spacing[3 * b + 2] - (k + 0.5)
+        ni = i
+        nj = j
+        nk = k
+        if abs(d0) >= abs(d1) and abs(d0) >= abs(d2):
+            ni = i + (1 if d0 > 0 else -1)
+        elif abs(d1) >= abs(d2):
+            nj = j + (1 if d1 > 0 else -1)
+        else:
+            nk = k + (1 if d2 > 0 else -1)
+        out = 1
+        if ni >= 0 and ni < cx and nj >= 0 and nj < cy and nk >= 0 and nk < cz:
+            # In its own box: masked, as the face is there; refined is inside.
+            if (marks[cell_start[b] + ni + cx * (nj + cy * nk)] & hidden) == 0:
+                out = 0
+        else:
+            g = global_of[b]
+            level = table.level[g]
+            q0 = table.lo[3 * g] + ni
+            q1 = table.lo[3 * g + 1] + nj
+            q2 = table.lo[3 * g + 2] + nk
+            while level >= 0 and out == 1:
+                if table.find(level, q0, q1, q2, 0, -1, table.count) >= 0:
+                    out = 0
+                elif level > 0:
+                    q0 = q0 // ratios[3 * (level - 1)]
+                    q1 = q1 // ratios[3 * (level - 1) + 1]
+                    q2 = q2 // ratios[3 * (level - 1) + 2]
+                level -= 1
+        keep[f] = out
+
+
+def _hierarchy_boundary(amr, data, fields):
+    """``extract_surface`` of the box set ``data`` of the hierarchy ``amr``: the faces of
+    its boxes' surfaces on the hierarchy's boundary (``_boundary_faces``), not between
+    sibling boxes or against another level. 3D; any rank's boxes count, every rank
+    holding the whole table of boxes (``box_table``)."""
+    from tack.dataset._box_table import box_table
+    from tack.dataset.algorithms._common import _compact
+    from tack.dataset.algorithms.extract_cells import extract_cells
+    from tack.dataset.box_set import by_groups
+    from tack.dataset.ghosts import Ghosts
+    from tack.dataset.spaces import Constant
+
+    topology = data.topology
+    names = list(data.fields) if fields is None else list(fields)
+    data.fields[_CELL] = Field(Constant(data), CountingArray(
+        data.num_cells, dtype=tack.i64))
+    surface = by_groups(extract_surface, data, fields=[*names, _CELL],
+                        stack=[*names, _CELL])
+    del data.fields[_CELL]
+    cell = surface.fields.pop(_CELL)
+    n = surface.num_cells
+    if not n:
+        return surface
+    levels = np.asarray(topology.box_levels, np.int64)
+    within = np.zeros(len(levels), np.int64)            # each box's place in its level
+    for level in np.unique(levels):
+        mine = levels == level
+        within[mine] = np.arange(int(mine.sum()))
+    table = box_table(amr, data.device)
+    global_of = table.starts[levels] + np.asarray(amr._first, np.int64)[levels] + within
+    ratios = np.ones((max(amr.num_levels - 1, 1), 3), np.int64)
+    for level, r in enumerate(amr.ratios):
+        ratios[level, :len(np.atleast_1d(r))] = np.atleast_1d(r)
+    cells = np.asarray(topology.box_cells, np.int64).reshape(-1, 3)
+    positions = data.geometry.values
+
+    def i64(a):
+        return tack.array(np.ascontiguousarray(np.asarray(a, np.int64).reshape(-1)), tack.i64)
+
+    with data.device:
+        keep = tack.empty((n,), tack.i32)
+        _boundary_faces(surface.topology.offsets, surface.topology.connectivity,
+                        arrays.materialize(surface.geometry.values),
+                        arrays.materialize(cell.values),
+                        i64(np.concatenate([topology.cell_start.numpy(), [data.num_cells]])),
+                        i64(cells), positions.origin, positions.spacing, i64(global_of),
+                        i64(ratios), table, data.ghosts.cells, int(Ghosts.HIDDENCELL),
+                        len(cells), keep)
+        kept = _compact(keep, tack.i64)[1]
+    return extract_cells(surface, kept)
+
+
 @on_inputs_device
-def extract_surface(data, faces=None, fields=None, level=None, level_field=False):
+def extract_surface(data, faces=None, fields=None, level=None, level_field=False,
+                    each_box=False):
     """The ``faces`` -- a face ``Set`` (as ``boundary_faces`` returns), a set's name
     in ``data.sets``, or face ids (a field or an array); by default the boundary
     (``boundary_faces``), VTK's external faces -- as a dataset on the points they use: a 3D
@@ -476,11 +599,16 @@ def extract_surface(data, faces=None, fields=None, level=None, level_field=False
     marked. The surface's points are owned once (``generate_global_ids`` marks
     them where the pieces had no ghost cells).
 
-    Of an ``AMRDataSet``, its boxes' surfaces (each box's open faces, refined cells
-    left out) over its box set (``amr.box_set()``, or one ``level``'s; with
-    ``level_field`` each face's level), one dataset; each group of same-shaped boxes
-    stacked into one structured grid, so the open faces are found by index. A box
-    set itself, given with no ``faces``, goes the same way.
+    Of a 3D ``AMRDataSet``, the hierarchy's boundary: the faces of its visible cells
+    (refined cells left out) whose cell beyond is in no box of their level or a
+    coarser one, or hidden in their own box -- not the faces between sibling boxes,
+    nor around refined regions or against a coarser level; any rank's boxes count.
+    With ``each_box``, every box's own surface (its open faces, as box by box gives
+    them). Over its box set (``amr.box_set()``, or one ``level``'s, that level's part
+    of the boundary; with ``level_field`` each face's level), one dataset (over MPI
+    ranks, one a rank); each group of same-shaped boxes stacked into one structured
+    grid, so the open faces are found by index. A box set itself, given with no
+    ``faces``, gives its boxes' surfaces.
     """
     from tack.dataset.amr import AMRDataSet
     from tack.dataset.box_set import BoxSetTopology
@@ -491,9 +619,14 @@ def extract_surface(data, faces=None, fields=None, level=None, level_field=False
                             "choose faces of its box set (amr.box_set()) instead")
         from tack.dataset.algorithms.contour import _of_hierarchy
 
-        return _of_hierarchy(extract_surface, data, None, (), fields, level, level_field)
-    if level is not None or level_field:
-        raise ValueError("level and level_field are for an AMRDataSet")
+        if each_box or data.dimension != 3:
+            return _of_hierarchy(extract_surface, data, None, (), fields, level,
+                                 level_field)
+        amr = data
+        return _of_hierarchy(lambda box, fields: _hierarchy_boundary(amr, box, fields),
+                             data, None, (), fields, level, level_field)
+    if level is not None or level_field or each_box:
+        raise ValueError("level, level_field and each_box are for an AMRDataSet")
     if (faces is None and isinstance(getattr(data, "topology", None), BoxSetTopology)
             and data.topology.dimension == 3):
         # Each group of same-shaped boxes stacked into a structured grid, its boxes

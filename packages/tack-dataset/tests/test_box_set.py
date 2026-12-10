@@ -611,7 +611,8 @@ def test_field_filters_of_a_hierarchy_are_the_boxes(d, name, run):
     ("clip", lambda data, **k: td.clip(data, td.implicit.Plane((1.6, 1.1, 0.7),
                                                                (0.3, 1.0, 0.2)), **k)),
     ("isovolume", lambda data, **k: td.isovolume(data, "p", 0.9, 1.7, **k)),
-    ("extract_surface", lambda data, **k: td.extract_surface(data, **k)),
+    ("extract_surface", lambda data, **k: td.extract_surface(
+        data, **k, **({"each_box": True} if isinstance(data, AMRDataSet) else {}))),
 ])
 def test_cuts_of_a_hierarchy_make_the_boxes_cells(d, name, run):
     """``clip``, ``isovolume`` and ``extract_surface`` of a hierarchy, over its box set,
@@ -632,3 +633,84 @@ def test_cuts_of_a_hierarchy_make_the_boxes_cells(d, name, run):
         assert _cells_by_corners(mine, ["c"]) == _appended_cells(theirs, ["c"])
         if mine.num_cells:
             assert set(mine.fields["level"].values.numpy().tolist()) == {level}
+
+
+def _boundary_by_hand(amr, level=None):
+    """The hierarchy's boundary faces, by brute force: each visible cell's faces whose
+    neighbour is in no box of the cell's level or a coarser one, as sorted face
+    centres (rounded)."""
+    from tack.dataset.ghosts import Ghosts
+
+    ratios = [np.asarray(r, np.int64) for r in amr.ratios]
+
+    def covered(lv, q):
+        for down in range(lv, -1, -1):
+            for lo, hi in amr.boxes(down):
+                if np.all(q >= lo) and np.all(q < hi):
+                    return True
+            if down:
+                q = q // ratios[down - 1]
+        return False
+
+    out = []
+    for lv, box in amr:
+        if level is not None and lv != level:
+            continue
+        lo = next(np.asarray(b[0]) for b in amr.boxes(lv)
+                  if np.all(np.asarray(b[0]) == np.asarray(box.topology.offset)))
+        dims = np.asarray(box.topology.point_dims) - 1
+        marks = box.ghosts.cells.numpy()
+        x0 = np.asarray(box.geometry.values.origin_tuple if hasattr(
+            box.geometry.values, "origin_tuple") else box.positions()[0])
+        h = (box.positions()[-1] - box.positions()[0]) / dims
+        for c in range(box.num_cells):
+            if marks[c] & (Ghosts.REFINEDCELL | Ghosts.HIDDENCELL):
+                continue
+            ijk = np.array([c % dims[0], (c // dims[0]) % dims[1], c // (dims[0] * dims[1])])
+            for a in range(3):
+                for s in (-1, 1):
+                    n = ijk.copy()
+                    n[a] += s
+                    if np.all(n >= 0) and np.all(n < dims):
+                        if marks[n[0] + dims[0] * (n[1] + dims[1] * n[2])] & Ghosts.HIDDENCELL:
+                            pass                        # hidden beside it: boundary
+                        else:
+                            continue
+                    elif covered(lv, lo + n):
+                        continue
+                    centre = x0 + (ijk + 0.5) * h
+                    centre[a] += 0.5 * s * h[a]
+                    out.append(tuple(np.round(centre, 6)))
+    return sorted(out)
+
+
+def _face_centres(surface):
+    x = surface.positions()
+    offsets = surface.topology.offsets.numpy()
+    rows = surface.topology.connectivity.numpy()
+    return sorted(tuple(np.round(x[rows[offsets[f]:offsets[f + 1]]].mean(axis=0), 6))
+                  for f in range(surface.num_cells))
+
+
+def test_the_surface_of_a_hierarchy_is_its_boundary():
+    """``extract_surface`` of a 3D hierarchy gives its boundary: each visible cell's
+    faces whose cell beyond is in no box of its level or a coarser one, not those
+    between siblings or around refined regions; ``each_box=True`` every box's own
+    surface; ``level=`` that level's part of the boundary."""
+    amr = hierarchy(3)
+    surface = td.extract_surface(amr, fields=["c"])
+    assert _face_centres(surface) == _boundary_by_hand(amr)
+    boxes = td.extract_surface(amr, each_box=True)
+    assert boxes.num_cells == sum(td.extract_surface(b).num_cells for b in _boxes(amr))
+    assert boxes.num_cells > surface.num_cells
+    for level in range(amr.num_levels):
+        assert _face_centres(td.extract_surface(amr, level=level)) == \
+            _boundary_by_hand(amr, level)
+    # Each face carries its cell's value, as the boxes' surfaces do.
+    assert surface.num_cells > 0 and list(surface.fields) == ["c"]
+    whole = dict(_cells_by_corners(td.extract_surface(amr, fields=["c"], each_box=True),
+                                   ["c"]))
+    for corners, value in _cells_by_corners(surface, ["c"]):
+        assert whole[corners] == value
+    with pytest.raises(ValueError, match="each_box"):
+        td.extract_surface(_boxes(amr)[0], each_box=True)

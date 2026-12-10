@@ -710,7 +710,10 @@ def stacked(data, fields=None, keep=None, copied=()):
                             **data._frame())
             for name in names:
                 field = data.fields[name]
-                values = arrays.materialize(field.values)
+                # A view reads the field where it is, an implicit array too (computed
+                # a read); a copy reads it once.
+                values = (arrays.materialize(field.values) if name in copied
+                          else field.values)
                 on = "cells" if (isinstance(field.space, Constant) or (
                     isinstance(field.space, Values) and field.space.on == "cells")) else "points"
                 element = (tack.vec(arrays.width_of(values), arrays.dtype_of(values))

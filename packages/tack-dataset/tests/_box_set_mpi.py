@@ -121,10 +121,12 @@ def main():
                     [td.gradients(b, "p").values.numpy() for b in mine_boxes]))
             else:
                 assert len(grads) == 0
-            # The cuts: each rank's dataset its boxes' cells, together one process's.
+            # The cuts: each rank's dataset its boxes' cells, together one process's (the
+            # hierarchy's boundary too, its neighbours on other ranks counting).
             for cut in (lambda h: td.clip(h, "p", 1.2, fields=[]),
                         lambda h: td.isovolume(h, "p", 0.9, 1.7, fields=[]),
-                        lambda h: td.extract_surface(h, fields=[])):
+                        lambda h: td.extract_surface(h, fields=[]),
+                        lambda h: td.extract_surface(h, fields=[], each_box=True)):
                 piece = cut(amr)
                 piece = piece if hasattr(piece, "num_cells") else next(iter(piece))
                 assert comm.allreduce(piece.num_cells) == cut(alone).num_cells, (d, deal)

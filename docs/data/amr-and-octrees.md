@@ -153,7 +153,10 @@ what it gives box by box:
   Each gives a field on the box set, which `amr.with_field` puts on the boxes.
 - **New geometry:** `threshold`, `contour`, `slice`, `slice_plane`, `clip`,
   `isovolume`, `extract_surface`. Each gives one dataset (one a rank over MPI),
-  with each cell's level on request (`level_field=True`).
+  with each cell's level on request (`level_field=True`). `extract_surface` of a
+  3D hierarchy is its boundary: the faces whose cell beyond is in no box of their
+  level or a coarser one, not those between sibling boxes or around refined
+  regions; `each_box=True` gives every box's own surface.
 
 `statistics`, `entropy`, `probe`, `voxelize`,
 `ghost_cells`, `update_ghosts` and `average_down` their own way. Any other
