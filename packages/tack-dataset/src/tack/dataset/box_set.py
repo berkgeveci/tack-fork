@@ -307,6 +307,46 @@ class _TableVec3(_Implicit):
 
 
 @tack.func
+def _table_seek(t, e):
+    """Entity ``e`` of a table (``_Table...``) as its box and (i, j, k) there: the
+    lookup and the division once, for a run of entities to step through
+    (``_table_next``)."""
+    b = _box_of(t.first, t.starts, t.shift, e)
+    local = e - t.starts[b]
+    nx = t.dims[3 * b]
+    ny = t.dims[3 * b + 1]
+    rest = local // nx
+    return b, local % nx, rest % ny, rest // ny
+
+
+@tack.func
+def _table_next(t, b, i, j, k):
+    """The entity after (``b``; ``i``, ``j``, ``k``), x fastest, then the next box."""
+    ni = i + 1
+    nj = j
+    nk = k
+    nb = b
+    if ni == t.dims[3 * b]:
+        ni = 0
+        nj = j + 1
+        if nj == t.dims[3 * b + 1]:
+            nj = 0
+            nk = k + 1
+            if nk == t.dims[3 * b + 2]:
+                nk = 0
+                nb = b + 1
+    return nb, ni, nj, nk
+
+
+def reads_by_box(field, dtype=None):
+    """Whether ``field``'s values are a table of per-box arrays read by box (prototype),
+    in ``dtype`` if given."""
+    values = field.values
+    return (_BY_BOX and hasattr(values, "get_box_cell")
+            and (dtype is None or arrays.dtype_of(values) is dtype))
+
+
+@tack.func
 def _load3(table, b, at, like):
     return tack.vec3(tack.indirect_load(table, b, at, like),
                      tack.indirect_load(table, b, at + 1, like),
@@ -743,7 +783,11 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
                     f"is in {type(parts[0].space).__name__}")
             table = None
             if _TABLES and arrays._joined_view([f.values for f in parts]) is None:
-                table = _table_of([f.values for f in parts], topology.box_cells)
+                live = np.arange(3) < amr.dimension
+                cells_ = np.asarray(topology.box_cells, np.int64)
+                table = _table_of([f.values for f in parts],
+                                  cells_ if kind == "cells"
+                                  else np.where(live, cells_ + 1, 1))
             values = ([f.values for f in parts] if table is not None else
                       [arrays.materialize(f.values) for f in parts])
             if any(_kind(f) != kind or str(f.unit) != str(parts[0].unit)

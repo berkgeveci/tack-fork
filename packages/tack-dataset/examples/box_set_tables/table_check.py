@@ -24,16 +24,27 @@ def run(a):
     out["fieldtype"] = (type(s.fields[name].values).__name__, type(s.fields["v"].values).__name__)
     lo = float(np.median(s.fields[name].values.numpy()) if False else 0); out["thr"] = td.threshold(a, name, THR, 1e9).num_cells
     out["mag"] = td.magnitude(a, "v").values.numpy()
-    out["int"] = td.integrate(a, [name]).fields[name].values.numpy() if hasattr(td.integrate(a, [name]), "fields") else None
+    r = td.integrate(a, [name]); out["int"] = (r.measure, dict(r.values)[name] if isinstance(r.values, dict) else r.values)
     out["proj"] = td.project(a, name, td.H1).values.numpy()
     return out
 
 THR = float(np.median(amr.box_set([name]).fields[name].values.numpy()))
+import importlib; M, I, F, P = (importlib.import_module("tack.dataset.algorithms." + m) for m in ("magnitude", "integrate", "_amr_faces", "project"))
+calls = {}
+def counting(mod, name):
+    k = getattr(mod, name)
+    def wrapped(*a, **kw):
+        calls[name] = calls.get(name, 0) + 1
+        return k(*a, **kw)
+    setattr(mod, name, wrapped)
+for mod, kname in ((M, "_magnitudes_by_box"), (I, "_weighted_chunks_by_box"), (F, "_means_across_faces_by_box"), (P, "_cell_means_at_points_by_box")):
+    counting(mod, kname)
 base = run(amr)
+print("base int", base["int"])
 for layout in ("separate", "fab"):
     for tables in (False, True):
         a = rebuilt(amr, [name, "v"], layout)
         bs._TABLES = tables
         r = run(a)
-        same = all(np.array_equal(np.asarray(base[k]), np.asarray(r[k])) for k in base if k != "fieldtype")
-        print(layout, "tables" if tables else "copy", r["fieldtype"], "same:", same, r["thr"])
+        same = all(np.array_equal(np.asarray(base[k], dtype=object if k == "int" else None), np.asarray(r[k], dtype=object if k == "int" else None)) for k in base if k != "fieldtype")
+        print(layout, "tables" if tables else "copy", r["fieldtype"], "same:", same, r["thr"], dict(calls)); calls.clear()

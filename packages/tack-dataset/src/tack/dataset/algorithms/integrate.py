@@ -560,6 +560,24 @@ def _weighted_chunks(values, weights, chunk, n, out):
         out[k] = total
 
 
+from tack.dataset.box_set import _table_next, _table_seek  # noqa: E402
+
+
+@tack.kernel
+def _weighted_chunks_by_box(values, weights, chunk, n, out):
+    # _weighted_chunks over a box set's table of per-box arrays (prototype): each
+    # chunk finds its first entry's box and (i, j, k) once, then steps through them.
+    for k in range(out.shape[0]):
+        total = out[k] * 0.0
+        start = k * chunk
+        b, ci, cj, ck = _table_seek(values, start)
+        for i in range(start, min((k + 1) * chunk, n)):
+            if weights[i] != 0:
+                total += values.get_box_cell(b, [ci, cj, ck]) * weights[i]
+            b, ci, cj, ck = _table_next(values, b, ci, cj, ck)
+        out[k] = total
+
+
 #: Entries a chunk of ``_weighted_chunks``: its sums go to the host, summed there in f64.
 _CHUNK = 4096
 
@@ -574,7 +592,11 @@ def _weighted_sum(values, weights):
     acc = tack.f64 if get_backend().supports_f64 else arrays.dtype_of(values)
     chunks = max(-(-n // _CHUNK), 1)
     out = tack.zeros((chunks,), tack.vec(width, acc) if width else acc)
-    if n:
+    from tack.dataset.box_set import _BY_BOX
+
+    if n and _BY_BOX and hasattr(values, "get_box_cell"):
+        _weighted_chunks_by_box(values, weights, _CHUNK, n, out)
+    elif n:
         _weighted_chunks(values, weights, _CHUNK, n, out)
     return np.asarray(out.numpy(), np.float64).sum(axis=0)
 

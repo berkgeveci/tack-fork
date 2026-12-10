@@ -18,6 +18,15 @@ def _magnitudes(values, out):
         out[i] = values[i].norm()
 
 
+@tack.kernel
+def _magnitudes_by_box(cells, values, out):
+    # _magnitudes reading each cell in its box by (i, j, k) (prototype: a box set's
+    # table of per-box arrays).
+    for c in cells:
+        out[cells.entity_id(c)] = values.get_box_cell(cells.point_box(c),
+                                                      cells.cell_index(c)).norm()
+
+
 @on_inputs_device
 def magnitude(data, field, level=None):
     """Each vector's length (Viskores' VectorMagnitude): a scalar field in the
@@ -36,6 +45,13 @@ def magnitude(data, field, level=None):
     n = size_of(field.values)
     dtype = _floating_dtype(field.values)
     out = _scalars(n, dtype)
-    if n:
+    from tack.dataset.box_set import reads_by_box
+    from tack.dataset.spaces import Constant
+
+    if n and isinstance(field.space, Constant) and reads_by_box(field, dtype):
+        for group in data.topology.groups():
+            if group.count:
+                _magnitudes_by_box(group.view(), field.values, out)
+    elif n:
         _magnitudes(_converted(field.values, dtype), out)
     return Field(field.space, out, field.unit)

@@ -354,6 +354,83 @@ def _means_across_faces(faces, cells, global_of, values, halo, out):
         out[faces.grid.point_start[b] + pi + faces.grid.nx * (pj + faces.grid.ny * k)] = total / n
 
 
+@tack.kernel
+def _means_across_faces_by_box(faces, cells, global_of, values, halo, out):
+    # _means_across_faces reading each cell in its box by (i, j, k) (prototype: a box
+    # set's table of per-box arrays, values.get_box_cell).
+    # Each point on a box's faces the mean of the cells around it in its level, at
+    # most 2^3, in increasing (k, j, i), as a ghost layer's projection sums them: in
+    # its own box, else in the sibling holding the cell (the last one found first,
+    # then the level's bins), on this rank or in the halo; a cell in no box of the
+    # level is not read. The points inside a box were each box's own already.
+    for s in range(faces.total):
+        q, pi, pj, k = faces.point(s)
+        b = faces.grid.grids[q]
+        g = global_of[b]
+        level = cells.table.level[g]
+        total = values.get_box_cell(b, [0, 0, 0]) * 0
+        n = 0
+        last = tack.i64(-1)
+        for dk in range(2):
+            for dj in range(2):
+                for di in range(2):
+                    ci = pi - 1 + di
+                    cj = pj - 1 + dj
+                    ck = k - 1 + dk
+                    rb = tack.i64(-1)
+                    ri = tack.i64(0)
+                    rj = tack.i64(0)
+                    rk = tack.i64(0)
+                    if ci >= 0 and ci < faces.grid.cx and cj >= 0 and cj < faces.grid.cy and ck >= 0 \
+                            and ck < faces.grid.cz:
+                        rb = b
+                        ri = ci
+                        rj = cj
+                        rk = ck
+                    elif faces.grid.nz > 1 or ck == 0:
+                        q0 = cells.table.lo[3 * g] + ci
+                        q1 = cells.table.lo[3 * g + 1] + cj
+                        q2 = cells.table.lo[3 * g + 2] + ck
+                        j = tack.i64(-1)
+                        if last >= 0 and cells.table.holds(last, q0, q1, q2, 0) == 1:
+                            j = last
+                        else:
+                            j = cells.find(level, q0, q1, q2)
+                        if j >= 0:
+                            last = j
+                            nx = cells.table.hi[3 * j] - cells.table.lo[3 * j]
+                            ny = cells.table.hi[3 * j + 1] - cells.table.lo[3 * j + 1]
+                            if cells.local[j] >= 0:
+                                rb = cells.local[j]
+                                ri = q0 - cells.table.lo[3 * j]
+                                rj = q1 - cells.table.lo[3 * j + 1]
+                                rk = q2 - cells.table.lo[3 * j + 2]
+                            elif cells.halo_start[j] >= 0:
+                                w0 = cells.win_lo[3 * j]
+                                w1 = cells.win_lo[3 * j + 1]
+                                w2 = cells.win_lo[3 * j + 2]
+                                wx = cells.win_hi[3 * j] - w0
+                                wy = cells.win_hi[3 * j + 1] - w1
+                                if (q0 >= w0 and q0 < cells.win_hi[3 * j] and q1 >= w1
+                                        and q1 < cells.win_hi[3 * j + 1] and q2 >= w2
+                                        and q2 < max(cells.win_hi[3 * j + 2], w2 + 1)):
+                                    v = halo[cells.halo_start[j] + (q0 - w0) + wx * (
+                                        (q1 - w1) + wy * (q2 - w2))]
+                                    if n == 0:
+                                        total = v
+                                    else:
+                                        total += v
+                                    n += 1
+                    if rb >= 0:
+                        v = values.get_box_cell(rb, [ri, rj, rk])
+                        if n == 0:
+                            total = v
+                        else:
+                            total += v
+                        n += 1
+        out[faces.grid.point_start[b] + pi + faces.grid.nx * (pj + faces.grid.ny * k)] = total / n
+
+
 class _FaceTables:
     """``_LevelCells`` and ``_FaceHalo`` of a hierarchy and its box set's boxes, made
     once (collective) and kept on the hierarchy."""
@@ -450,8 +527,12 @@ def face_means(amr, data, values, level=None):
                 _means_kernel(values)(points, values, out)
                 faces = _FacePoints(points)
                 if faces.total:
-                    _means_across_faces(faces, tables.cells, tables.global_of, values,
-                                        halo_values, out)
+                    from tack.dataset.box_set import _BY_BOX
+
+                    (_means_across_faces_by_box
+                     if _BY_BOX and hasattr(values, "get_box_cell")
+                     else _means_across_faces)(faces, tables.cells, tables.global_of,
+                                               values, halo_values, out)
     return out
 
 
