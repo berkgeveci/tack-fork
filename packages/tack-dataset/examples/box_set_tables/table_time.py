@@ -36,7 +36,7 @@ bs._TABLES = tables
 cut = 20.0
 
 
-def timed(label, call, repeat=3):
+def timed(label, call, repeat=4):
     rows = []
     for k in range(repeat):
         gc.collect()
@@ -52,7 +52,7 @@ def timed(label, call, repeat=3):
     return out
 
 
-print(f"{layout}, {'table' if tables else 'copy'}{', in place' if os.environ.get('TACK_TABLES_IN_PLACE') else ''}", flush=True)
+print(f"{layout}, {'table' if tables else 'copy'}{', in place' if os.environ.get('TACK_TABLES_IN_PLACE') else ''}{', by box' if tables and os.environ.get('TACK_TABLES_BY_BOX', '1') == '1' else ''}", flush=True)
 s = timed("box_set (join)", lambda: amr.box_set([S, V]), repeat=2)
 print(f"  field types: {type(s.fields[S].values).__name__}, "
       f"{type(s.fields[V].values).__name__}", flush=True)

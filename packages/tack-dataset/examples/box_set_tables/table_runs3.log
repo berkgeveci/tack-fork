@@ -1,0 +1,84 @@
+load { 5.06 7.51 18.44 }
+joined, copy
+  box_set (join)             153 / 20 ms   peak 0.00 / 0.00 GiB
+  field types: Array, Array
+  threshold                  706 / 213 / 215 / 201 ms   peak 6.40 / 6.40 GiB
+    5809 cells
+  magnitude (velocity)       90 / 33 / 32 / 33 ms   peak 0.68 / 0.68 GiB
+    sum 1.5139925760e+09
+  integrate                  438 / 153 / 145 / 152 ms   peak 3.58 / 3.58 GiB
+  project to points          819 / 520 / 525 / 529 ms   peak 0.78 / 0.77 GiB
+    sum 3.3729136000e+07
+load { 5.01 7.32 18.06 }
+  (separate arrays made in 1.7 s)
+separate, copy
+  box_set (join)             823 / 38 ms   peak 2.73 / 0.00 GiB
+  field types: Array, Array
+  threshold                  726 / 236 / 216 / 223 ms   peak 6.40 / 6.40 GiB
+    5809 cells
+  magnitude (velocity)       55 / 44 / 41 / 46 ms   peak 0.68 / 0.68 GiB
+    sum 1.5139925760e+09
+  integrate                  277 / 189 / 155 / 161 ms   peak 3.58 / 3.58 GiB
+  project to points          708 / 540 / 570 / 579 ms   peak 0.78 / 0.77 GiB
+    sum 3.3729136000e+07
+load { 5.15 7.24 17.84 }
+  (separate arrays made in 1.7 s)
+separate, table, in place
+  box_set (join)             247 / 34 ms   peak 0.01 / 0.00 GiB
+  field types: _TableScalars, _TableVec3
+  threshold                  733 / 365 / 386 / 476 ms   peak 6.40 / 6.40 GiB
+    5809 cells
+  magnitude (velocity)       76 / 54 / 47 / 49 ms   peak 0.68 / 0.68 GiB
+    sum 1.5139925760e+09
+  integrate                  286 / 193 / 169 / 176 ms   peak 3.58 / 3.58 GiB
+  project to points          1292 / 751 / 756 / 753 ms   peak 0.78 / 0.77 GiB
+    sum 3.3729136000e+07
+load { 7.80 7.75 17.72 }
+  (separate arrays made in 1.9 s)
+separate, table, in place, by box
+  box_set (join)             431 / 28 ms   peak 0.01 / 0.00 GiB
+  field types: _TableScalars, _TableVec3
+  threshold                  527 / 229 / 227 / 217 ms   peak 6.40 / 6.40 GiB
+    5809 cells
+  magnitude (velocity)       59 / 53 / 49 / 47 ms   peak 0.68 / 0.68 GiB
+    sum 1.5139925760e+09
+  integrate                  300 / 179 / 167 / 155 ms   peak 3.58 / 3.58 GiB
+  project to points          816 / 655 / 661 / 665 ms   peak 0.78 / 0.77 GiB
+    sum 3.3729136000e+07
+load { 7.21 7.61 17.50 }
+  (fab arrays made in 2.1 s)
+fab, copy
+  box_set (join)             2778 / 164 ms   peak 4.77 / 0.00 GiB
+  field types: Array, Array
+  threshold                  745 / 389 / 391 / 361 ms   peak 6.40 / 6.40 GiB
+    5809 cells
+  magnitude (velocity)       125 / 106 / 104 / 102 ms   peak 0.68 / 0.68 GiB
+    sum 1.5139925760e+09
+  integrate                  335 / 249 / 238 / 227 ms   peak 3.58 / 3.58 GiB
+  project to points          868 / 580 / 584 / 577 ms   peak 0.78 / 0.77 GiB
+    sum 3.3729136000e+07
+load { 6.06 7.32 17.11 }
+  (fab arrays made in 2.1 s)
+fab, table, in place
+  box_set (join)             236 / 29 ms   peak 0.01 / 0.00 GiB
+  field types: _TableFabScalars, _TableFabVec3
+  threshold                  1423 / 1070 / 1128 / 1151 ms   peak 6.40 / 6.40 GiB
+    5809 cells
+  magnitude (velocity)       150 / 128 / 136 / 136 ms   peak 0.68 / 0.68 GiB
+    sum 1.5139925760e+09
+  integrate                  395 / 272 / 242 / 358 ms   peak 3.58 / 3.58 GiB
+  project to points          2217 / 1983 / 2031 / 1910 ms   peak 0.78 / 0.77 GiB
+    sum 3.3729136000e+07
+load { 7.05 7.42 16.80 }
+  (fab arrays made in 2.1 s)
+fab, table, in place, by box
+  box_set (join)             237 / 31 ms   peak 0.01 / 0.00 GiB
+  field types: _TableFabScalars, _TableFabVec3
+  threshold                  592 / 210 / 212 / 234 ms   peak 6.40 / 6.40 GiB
+    5809 cells
+  magnitude (velocity)       141 / 131 / 114 / 126 ms   peak 0.68 / 0.68 GiB
+    sum 1.5139925760e+09
+  integrate                  361 / 263 / 228 / 242 ms   peak 3.58 / 3.58 GiB
+  project to points          815 / 792 / 710 / 712 ms   peak 0.78 / 0.77 GiB
+    sum 3.3729136000e+07
+ALL DONE
