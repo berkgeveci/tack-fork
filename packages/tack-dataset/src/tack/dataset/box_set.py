@@ -24,6 +24,8 @@ Image boxes of 2 or 3 dimensions on one device. Over MPI ranks a rank's box set
 holds its own boxes (D9). ``AMRDataSet.box_set`` makes one; the filters that take a
 hierarchy (``FILTERS``) run over it."""
 
+import os
+
 import numpy as np
 
 import tack
@@ -232,6 +234,187 @@ def _buckets(starts, shift):
     first = np.searchsorted(starts, np.arange(count, dtype=np.int64) << shift,
                             side="right") - 1
     return np.maximum(first, 0).astype(np.int64)
+
+
+# -- prototype: per-box arrays read in place through a table of addresses (CPU) --------
+
+#: Prototype switch: a field whose boxes hold separate CPU arrays (not views of one
+#: buffer) is read in place through a table of their addresses
+#: (``tack.indirect_load``), instead of joined by a copy.
+_TABLES = os.environ.get("TACK_BOX_SET_TABLES", "") == "1"
+
+
+@tack.func
+def _box_of(first, starts, shift, e):
+    b = first[e >> shift]
+    while starts[b + 1] <= e:
+        b += 1
+    return b
+
+
+@tack.device_class
+class _TableScalars(_Implicit):
+    """Every box's own array end to end, read in place: entity ``e``'s box by the
+    buckets (as ``_BoxValues``), then its value at ``e - starts[box]`` in that box's
+    array, through the table of addresses."""
+
+    _READ_IN_PLACE = True
+
+    def __init__(self, table, like, starts, first, shift, keep, count, dtype):
+        self.table, self.like, self.starts, self.first = table, like, starts, first
+        self.shift = shift
+        self._keep = keep
+        _metadata(self, count, None, dtype)
+
+    @tack.func
+    def get(self, e):
+        b = _box_of(self.first, self.starts, self.shift, e)
+        return tack.indirect_load(self.table, b, e - self.starts[b], self.like)
+
+
+@tack.device_class
+class _TableVec3(_Implicit):
+    """``_TableScalars`` of 3-vectors, interleaved in each box's array."""
+
+    _READ_IN_PLACE = True
+
+    def __init__(self, table, like, starts, first, shift, keep, count, dtype):
+        self.table, self.like, self.starts, self.first = table, like, starts, first
+        self.shift = shift
+        self._keep = keep
+        _metadata(self, count, 3, dtype)
+
+    @tack.func
+    def get(self, e):
+        b = _box_of(self.first, self.starts, self.shift, e)
+        at = 3 * (e - self.starts[b])
+        return tack.vec3(tack.indirect_load(self.table, b, at, self.like),
+                         tack.indirect_load(self.table, b, at + 1, self.like),
+                         tack.indirect_load(self.table, b, at + 2, self.like))
+
+
+@tack.func
+def _fab_at(dims, g, b, local):
+    """A box's cell ``local`` (x fastest over its own cells) in its array grown by ``g``
+    ghost layers a side, as an AMReX FAB holds it."""
+    nx = dims[3 * b]
+    ny = dims[3 * b + 1]
+    i = local % nx
+    rest = local // nx
+    j = rest % ny
+    k = rest // ny
+    return ((k + g) * (ny + 2 * g) + (j + g)) * (nx + 2 * g) + (i + g)
+
+
+@tack.device_class
+class _TableFabScalars(_Implicit):
+    """``_TableScalars`` of boxes held with ``g`` ghost layers (``_FabCells``): each
+    box's cells read inside its grown array, by its dimensions (``dims``)."""
+
+    _READ_IN_PLACE = True
+
+    def __init__(self, table, like, starts, first, shift, dims, g, keep, count, dtype):
+        self.table, self.like, self.starts, self.first = table, like, starts, first
+        self.shift, self.dims, self.g = shift, dims, g
+        self._keep = keep
+        _metadata(self, count, None, dtype)
+
+    @tack.func
+    def get(self, e):
+        b = _box_of(self.first, self.starts, self.shift, e)
+        return tack.indirect_load(self.table, b,
+                                  _fab_at(self.dims, self.g, b, e - self.starts[b]),
+                                  self.like)
+
+
+@tack.device_class
+class _TableFabVec3(_Implicit):
+    """``_TableFabScalars`` of 3-vectors."""
+
+    _READ_IN_PLACE = True
+
+    def __init__(self, table, like, starts, first, shift, dims, g, keep, count, dtype):
+        self.table, self.like, self.starts, self.first = table, like, starts, first
+        self.shift, self.dims, self.g = shift, dims, g
+        self._keep = keep
+        _metadata(self, count, 3, dtype)
+
+    @tack.func
+    def get(self, e):
+        b = _box_of(self.first, self.starts, self.shift, e)
+        at = 3 * _fab_at(self.dims, self.g, b, e - self.starts[b])
+        return tack.vec3(tack.indirect_load(self.table, b, at, self.like),
+                         tack.indirect_load(self.table, b, at + 1, self.like),
+                         tack.indirect_load(self.table, b, at + 2, self.like))
+
+
+@tack.device_class
+class _FabCells(_Implicit):
+    """One box's cell values held with ``g`` ghost layers a side (an AMReX FAB): cell
+    ``c`` (x fastest over the box's ``nx * ny * nz`` cells) read inside the grown
+    array ``values`` (scalars, or ``width`` components interleaved)."""
+
+    def __init__(self, values, nx, ny, nz, g):
+        self.values = values
+        self.nx, self.ny, self.nz, self.g = nx, ny, nz, g
+        _metadata(self, nx * ny * nz, arrays.width_of(values), arrays.dtype_of(values))
+
+    @tack.func
+    def get(self, c):
+        i = c % self.nx
+        rest = c // self.nx
+        j = rest % self.ny
+        k = rest // self.ny
+        return self.values[((k + self.g) * (self.ny + 2 * self.g) + (j + self.g))
+                           * (self.nx + 2 * self.g) + (i + self.g)]
+
+
+def _host_address(values):
+    """The address of a stored CPU array's first value, or None."""
+    from tack.lang.array import Array
+
+    if type(values) is not Array or values.layout != "aos":
+        return None
+    buffer = values._buffer
+    if getattr(buffer, "backend_name", None) != "cpu":
+        return None
+    data = buffer._data
+    if not data.flags.c_contiguous:
+        return None
+    return data.ctypes.data
+
+
+def _table_of(values):
+    """The boxes' values ``values`` read in place through a table of addresses (a
+    ``_Table...`` implicit array), or None where they are not separate CPU arrays
+    of one type, or ``_FabCells`` of them."""
+    fabs = all(isinstance(v, _FabCells) for v in values)
+    stored = [v.values for v in values] if fabs else values
+    addresses = [_host_address(v) for v in stored]
+    if not values or any(a is None for a in addresses):
+        return None
+    width = arrays.width_of(stored[0])
+    dtype = stored[0].scalar_dtype
+    if (width not in (None, 3)
+            or any(arrays.width_of(v) != width or v.scalar_dtype != dtype
+                   for v in stored)):
+        return None
+    sizes = np.array([arrays.size_of(v) for v in values], np.int64)
+    starts = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+    shift = _bucket_shift(starts)
+    args = (tack.array(np.array(addresses, np.int64), tack.i64),
+            tack.zeros((1,), dtype), tack.array(starts, tack.i64),
+            tack.array(_buckets(starts, shift), tack.i64), shift)
+    count = int(starts[-1])
+    if fabs:
+        dims = np.array([(v.nx, v.ny, v.nz) for v in values], np.int64).ravel()
+        g = values[0].g
+        if any(v.g != g for v in values):
+            return None
+        cls = _TableFabVec3 if width == 3 else _TableFabScalars
+        return cls(*args, tack.array(dims, tack.i64), g, list(stored), count, dtype)
+    cls = _TableVec3 if width == 3 else _TableScalars
+    return cls(*args, list(stored), count, dtype)
 
 
 class BoxSetTopology(_Topology):
@@ -517,7 +700,11 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
                 raise NotImplementedError(
                     f"a box set carries fields with values on cells or points; {name!r} "
                     f"is in {type(parts[0].space).__name__}")
-            values = [arrays.materialize(f.values) for f in parts]
+            table = None
+            if _TABLES and arrays._joined_view([f.values for f in parts]) is None:
+                table = _table_of([f.values for f in parts])
+            values = ([f.values for f in parts] if table is not None else
+                      [arrays.materialize(f.values) for f in parts])
             if any(_kind(f) != kind or str(f.unit) != str(parts[0].unit)
                    or arrays.dtype_of(v) != arrays.dtype_of(values[0])
                    or arrays.width_of(v) != arrays.width_of(values[0])
@@ -529,7 +716,8 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
                 target = Values(data, space.on)
             else:
                 target = Constant(data) if kind == "cells" else H1(data)
-            together, stamp = _joined_and_stamp(values, [f.values for f in parts])
+            together, stamp = ((table, None) if table is not None else
+                               _joined_and_stamp(values, [f.values for f in parts]))
             data.fields[name] = Field(target, together, parts[0].unit)
             joined[(level, name)] = (tuple(parts), tuple(f.values for f in parts), kind,
                                      together, stamp)

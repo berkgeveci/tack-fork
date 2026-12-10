@@ -52,6 +52,8 @@ implicit, and ``materialize`` stores one, by a kernel.
 
 import math
 
+import os
+
 import numpy as np
 
 import tack
@@ -963,12 +965,19 @@ def _fill(array, out):
         out[k] = array.get(k)
 
 
+#: Prototype switch (study/box-set-table): ``materialize`` passes arrays marked
+#: ``_READ_IN_PLACE`` (the box set's tables of per-box arrays) through unchanged.
+_IN_PLACE = os.environ.get("TACK_TABLES_IN_PLACE", "") == "1"
+
+
 def materialize(values):
     """``values`` as a device array: itself if it is one, else computed by a kernel."""
     if not isinstance(values, _Implicit):
         return values
     if isinstance(values, _Explicit):
         return values.values
+    if _IN_PLACE and getattr(values, "_READ_IN_PLACE", False):
+        return values                   # prototype: a table of arrays read where they are
     out = tack.empty((values.size,), element_type(values), device=values._device)
     if values.size:
         _fill(values, out)
