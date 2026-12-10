@@ -472,12 +472,10 @@ def project(data, field, space, *, average="integral", level=None):
             # shared by sibling boxes takes one value, so a contour has no seams there.
             from tack.dataset.algorithms._amr_faces import face_means
 
+            # One level: only its boxes' points computed, its cells' neighbours read
+            # in the whole box set.
             whole = amr.box_set(names) if level is not None else data
-            values = face_means(amr, whole, _field(whole, field).values)
-            if level is not None and data.num_points:
-                first = next(k for k, (lv, _) in enumerate(amr) if lv == level)
-                start = int(whole.topology.point_start.numpy()[first])
-                values = values[start:start + data.num_points]
+            values = face_means(amr, whole, _field(whole, field).values, level)
             return Field(space, values, source.unit)
         return project(data, field, space, average=average)
     if level is not None:

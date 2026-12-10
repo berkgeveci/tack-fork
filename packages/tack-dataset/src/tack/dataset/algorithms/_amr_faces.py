@@ -348,10 +348,43 @@ class _FaceTables:
                 else tack.zeros((1,), tack.i64)
 
 
-def face_means(amr, data, values):
+def level_grids(data, level):
+    """``data``'s ``point_grids`` (the whole box set's), each group's boxes those of
+    ``level`` alone (all with ``level`` None), each point placed among the level's
+    points (``point_start`` less the level's first; a level's boxes are one run of
+    the whole's), and the number of the level's points: what ``project`` and
+    ``gradients`` at points run to give one level."""
+    topology = data.topology
+    grids = topology.point_grids()
+    if level is None:
+        return grids, data.num_points
+    levels = np.asarray(topology.box_levels, np.int64)
+    mine = np.flatnonzero(levels == level)
+    if not len(mine):
+        return [], 0
+    starts = topology.point_start.numpy().astype(np.int64)
+    first = int(starts[mine[0]])
+    count = int(starts[mine[-1] + 1] - first) if mine[-1] + 1 < len(starts) \
+        else data.num_points - first
+    out = []
+    with data.device:
+        shifted = tack.array(starts - first, tack.i64)
+        for cx, cy, cz, nx, ny, nz, boxes, cell_start, _ in grids:
+            members = boxes.numpy()
+            members = members[levels[members] == level]
+            if len(members):
+                out.append((cx, cy, cz, nx, ny, nz,
+                            tack.array(members.astype(boxes.dtype.numpy_dtype), boxes.dtype),
+                            cell_start, shifted))
+    return out, count
+
+
+def face_means(amr, data, values, level=None):
     """The box set ``data``'s (of the whole hierarchy ``amr``) point values of its cell
-    ``values``, across box faces within each level (the module's docstring);
-    collective over the hierarchy's ranks (the halo's exchange)."""
+    ``values``, across box faces within each level (the module's docstring); with
+    ``level``, that level's points alone, only its boxes' points computed (the
+    values read are the whole's). Collective over the hierarchy's ranks (the halo's
+    exchange)."""
     from tack.dataset.algorithms.project import _cell_means_at_points, _GridPoints
 
     tables = amr.__dict__.get("_face_tables")
@@ -379,12 +412,13 @@ def face_means(amr, data, values):
         parts = [received[s]["values"] for s in sources]
         halo_values = (arrays._joined(parts) if len(parts) > 1 else parts[0]) if parts \
             else tack.zeros((1,), element)
-        out = tack.empty((data.num_points,), element)
-        if data.num_points:
+        grids, count = level_grids(data, level)
+        out = tack.empty((count,), element)
+        if count:
             # Every point its own box's mean, then the points on box faces across
             # them: the GPU's threads inside boxes need not wait on those that look
             # boxes up (AMR-Wind on Metal: 1.8 s in one pass, 0.48 s in two).
-            for grid in data.topology.point_grids():
+            for grid in grids:
                 points = _GridPoints(*grid)
                 _cell_means_at_points(points, values, out)
                 faces = _FacePoints(points)
