@@ -1135,6 +1135,8 @@ def amr_ghost_box_set(amr, layers, fields):
     with device:
         topology = BoxSetTopology(cells, d, device)
         topology.box_levels = np.asarray(levels, np.int64)
+        topology.box_lo = np.asarray([ext[0] for _, _, _, _, _, ext in grown.boxes],
+                                     np.int64).reshape(-1, 3)
         live = np.arange(3) < d
         points = np.prod(np.where(live, cells + 1, 1), axis=1)
         starts = np.concatenate([[0], np.cumsum(points)]).astype(np.int64)
