@@ -5,7 +5,8 @@
 Each rank holds a share of each level's boxes (dealt in turn, or to every rank but
 the last); over its box set, ``threshold``, ``cell_centers`` and ``magnitude`` give
 on every rank what its boxes give one by one, and the cells ``threshold`` keeps over
-the ranks are one process's. Rank 0 prints ``ok`` for each case or fails."""
+the ranks are one process's; ``subdivide``, the first filter of a hierarchy, returns
+on a rank without boxes too. Rank 0 prints ``ok`` for each case or fails."""
 
 import os
 import sys
@@ -44,6 +45,14 @@ def main():
         alone = case.hierarchy(d)
         expected = td.threshold(alone, "c", 1.0, 3.5).num_cells
         for deal in ("cards", "idle"):
+            # Subdivision first, on a hierarchy nothing has made a box set of: a rank
+            # without boxes makes its empty part without the box set's gather, with
+            # the others' fields (each cell's level), and the ranks' cells are one
+            # process's.
+            fresh = shared(world, d, deal)
+            sub = next(iter(td.subdivide(fresh, 2, fields=[], level_field=True)))
+            assert sub.fields["level"].values.numpy().shape == (sub.num_cells,)
+            assert comm.allreduce(sub.num_cells) == td.subdivide(alone, 2, fields=[]).num_cells
             amr = shared(world, d, deal)
             boxes = [box for _, box in amr]
             out = td.threshold(amr, "c", 1.0, 3.5)

@@ -27,7 +27,8 @@ def mask_points(data, stride, fields=None, level=None, level_field=False):
     if isinstance(data, AMRDataSet):
         from tack.dataset.algorithms.contour import _of_hierarchy
 
-        return _of_hierarchy(mask_points, data, None, (stride,), fields, level, level_field)
+        return _of_hierarchy(_with_levels if level_field else mask_points, data, None,
+                             (stride,), fields, level, level_field)
     if level is not None or level_field:
         raise ValueError("level and level_field are for an AMRDataSet")
     if int(stride) < 1:
@@ -36,3 +37,25 @@ def mask_points(data, stride, fields=None, level=None, level_field=False):
     if data.num_points:
         _every(flags, int(stride))
     return _keep_points(data, flags, fields)
+
+
+def _with_levels(data, stride, fields=None):
+    """``mask_points`` of a hierarchy's box set ``data`` (``level_field``): each vertex's
+    level a cell field ``level``, its point's box's (a cell field of the set is not
+    carried to vertices)."""
+    import numpy as np
+
+    from tack.dataset.dataset import Field
+    from tack.dataset.spaces import Constant
+
+    out = mask_points(data, stride, None if fields is None
+                      else [k for k in fields if k != "level"])
+    topology = data.topology
+    live = np.arange(3) < topology.dimension
+    points = np.prod(np.where(live, np.asarray(topology.box_cells) + 1, 1), axis=1)
+    starts = np.concatenate([[0], np.cumsum(points)[:-1]]).astype(np.int64)
+    picked = np.arange(0, data.num_points, int(stride), dtype=np.int64)
+    box = np.searchsorted(starts, picked, side="right") - 1
+    levels = np.asarray(topology.box_levels, np.int64)[box].astype(np.int32)
+    out.fields["level"] = Field(Constant(out), tack.array(levels, tack.i32, device=out.device))
+    return out

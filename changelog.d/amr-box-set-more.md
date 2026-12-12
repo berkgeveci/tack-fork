@@ -15,3 +15,12 @@
   CPU, not a cell at a time: the same faces, on AMR-Wind's box set 1.56 s to
   1.22 s.
 - `AMRDataSet.with_field` no longer waits for the device's queued work.
+
+### Fixed
+
+- `gradients` at points and `project` to points of an AMR hierarchy with ghost
+  layers (`ghost_cells`) read each box's stored values from its own corner, not
+  its grown one, so values across box faces were other points' (in 3D every
+  point's gradient was wrong): they are now the one grid's.
+- `box_set(level_field=True)` of boxes that have a field `level` refuses it,
+  naming the clash, where it replaced theirs.

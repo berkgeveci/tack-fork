@@ -473,10 +473,11 @@ def _of_hierarchy(algorithm, data, first, args, fields, level, level_field):
     """``algorithm`` of an AMR hierarchy ``data``: of its box set (``level``'s boxes;
     with ``level_field`` each output cell's level), reading or carrying ``first`` (a
     field's name, or None) and ``fields``; over MPI ranks one dataset a rank."""
-    from tack.dataset.box_set import needed
+    from tack.dataset.box_set import field_keys, needed
     from tack.dataset.partitioned import PartitionedDataSet
 
     names = needed(data, first, fields)
+    fields = field_keys(fields)
     if level_field:
         if names is not None and "level" not in names:
             names = [*names, "level"]

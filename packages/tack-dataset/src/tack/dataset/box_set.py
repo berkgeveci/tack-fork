@@ -386,12 +386,13 @@ def _parts(amr, level=None):
         shift = _bucket_shift(starts)
         first = _buckets(starts, shift)
         topology.box_levels = np.asarray([lv for lv, _ in placed], np.int64)
-        # Each box's lower corner in its level (cells), as the boxes are placed.
+        # Each box's stored lower corner in its level (cells), as the boxes are placed:
+        # its grown extent's where it has ghost layers, which its stored cells start at.
         firsts = {lv: amr._first[lv] for lv in range(amr.num_levels)}
         seen = dict.fromkeys(range(amr.num_levels), 0)
         lows = []
         for lv, _ in placed:
-            lows.append(amr._boxes[lv][firsts[lv] + seen[lv]][0])
+            lows.append(amr._extents[lv][firsts[lv] + seen[lv]][0])
             seen[lv] += 1
         topology.box_lo = np.asarray(lows, np.int64).reshape(-1, 3)
         positions = _BoxSetPoints(
@@ -460,6 +461,10 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
         raise ValueError("refined takes one level's boxes (level=): over every level, "
                          "the finer levels' cells would count each region again")
     topology, positions, frame, dtype, device, schema = _parts(amr, level)
+    if level_field and "level" in schema:
+        # The schema is every rank's, so every rank refuses alike.
+        raise ValueError("level_field adds a cell field 'level', which the boxes have "
+                         "already: rename theirs, or leave level_field off")
     boxes = [box for lv, box in amr if level is None or lv == level]
     with device:
         data = DataSet(topology, positions, dtype=dtype, **frame)
@@ -551,9 +556,6 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False):
             data.ghosts = Ghosts(cells=_cleared(data.ghosts.cells, Ghosts.REFINEDCELL),
                                  points=_cleared(data.ghosts.points, Ghosts.REFINEDPOINT))
         if level_field:
-            if "level" in data.fields:
-                raise ValueError("level_field adds a cell field 'level', which the boxes "
-                                 "have already")
             starts = np.concatenate([[0], np.cumsum(np.prod(topology.box_cells, axis=1))])
             shift = _bucket_shift(starts)
             data.fields["level"] = Field(Constant(data), _BoxValues(
@@ -826,8 +828,12 @@ def _shifted(rows, base, out, at):
 
 def appended(pieces):
     """Unstructured datasets of one cell shape end to end as one: their points, cells
-    and the fields every piece has, numbered piece after piece; no point merged."""
+    and the fields every piece has, numbered piece after piece; no point merged. The
+    pieces' positions are taken relative to the first's origin (each rebased to it),
+    and their marks are joined where any piece has them (none where a piece has
+    none: owned)."""
     from tack.dataset.dataset import DataSet, Field
+    from tack.dataset.ghosts import Ghosts
     from tack.dataset.spaces import H1, Constant, Values
     from tack.dataset.topology import UnstructuredTopology, uniform_cells
 
@@ -836,6 +842,8 @@ def appended(pieces):
     if not pieces:
         return given[0] if given else None          # empty, but a dataset
     first = pieces[0]
+    # One frame: a piece made of a box keeps the box's origin, which may be another's.
+    pieces = [first] + [p.rebased(first.origin) for p in pieces[1:]]
     shape = int(first.topology.groups()[0].shape.ID)
     per_cell = int(first.topology.groups()[0].shape.NUM_POINTS)
     if any(len(p.topology.groups()) != 1 or int(p.topology.groups()[0].shape.ID) != shape
@@ -867,6 +875,15 @@ def appended(pieces):
             else:
                 space = Constant(out) if isinstance(field.space, Constant) else H1(out)
             out.fields[name] = Field(space, values, field.unit)
+        marks = {}
+        for kind, count in (("cells", lambda p: p.num_cells), ("points", lambda p: p.num_points)):
+            parts = [None if p.ghosts is None else getattr(p.ghosts, kind) for p in pieces]
+            if any(part is not None for part in parts):
+                marks[kind] = tack.concat([
+                    arrays.materialize(part) if part is not None
+                    else tack.zeros((count(p),), tack.u8) for p, part in zip(pieces, parts)])
+        if marks:
+            out.ghosts = Ghosts(cells=marks.get("cells"), points=marks.get("points"))
     return out
 
 
@@ -922,9 +939,77 @@ def needed(data, field, fields):
     """The fields of a hierarchy's box set a cut of ``field`` (a name, or not) reads
     and carries (``fields``: all by default), plus ``level`` when asked for: what
     ``box_set`` joins and ``by_groups`` stacks. ``None`` for all."""
-    if fields is None:
+    keys = field_keys(fields)
+    if keys is None:
         return None
-    names = [n for n in fields if isinstance(n, str)]
+    names = []
+    for key in keys:
+        name = key if isinstance(key, str) else key[0]
+        if name not in names:
+            names.append(name)
     if isinstance(field, str) and field not in names:
         names.append(field)
     return names
+
+
+def field_keys(fields):
+    """A filter's ``fields`` as it may be given -- ``None`` (all), one field's key (a
+    name, or ``(name, space)``), or several -- as ``None`` or a list of keys: a name is
+    not a sequence of letters."""
+    from tack.dataset.dataset import is_field_key
+
+    if fields is None:
+        return None
+    return [fields] if is_field_key(fields) else list(fields)
+
+
+def agreed(out, world):
+    """``out``, this rank's part of what a filter makes of a hierarchy (None on a rank
+    without boxes); on a rank without one, an empty dataset made as another rank's
+    is: its cell shape, frame, element type, fields and marks, with no values.
+    Collective over ``world``, every rank asking whatever its boxes, so a rank without
+    boxes never waits in a collective (``box_set``'s first gather) the others do not
+    enter."""
+    if world.size == 1:
+        return out
+    mine = None
+    if out is not None:
+        groups = out.topology.groups() if out.num_cells else []
+        marks = None if out.ghosts is None else (out.ghosts.cells is not None,
+                                                 out.ghosts.points is not None)
+        mine = (int(groups[0].shape.ID) if groups else None, out.dtype, out._frame(),
+                _schema(out), marks)
+    every = [m for m in world._allgather(mine) if m is not None]
+    if out is not None or not every:
+        return out
+    return _empty_as(next((m for m in every if m[0] is not None), every[0]))
+
+
+def _empty_as(layout):
+    """An empty unstructured dataset of ``layout`` (``agreed``'s): no points, no cells
+    of its shape, its fields and marks with no values, on the default device."""
+    from tack.dataset import shapes
+    from tack.dataset.dataset import DataSet, Field
+    from tack.dataset.ghosts import Ghosts
+    from tack.dataset.spaces import H1, Constant, Values
+    from tack.dataset.topology import UnstructuredTopology, uniform_cells
+    from tack.runtime.dispatch import as_device, get_backend
+
+    shape, dtype, frame, schema, marks = layout
+    with as_device(get_backend()):
+        types, offsets = uniform_cells(shape if shape is not None else int(shapes.Vertex.ID),
+                                       0, tack.i32)
+        topology = UnstructuredTopology(types, offsets, tack.empty((0,), tack.i32),
+                                        num_points=0)
+        out = DataSet(topology, tack.empty((0,), tack.vec(3, dtype)), dtype=dtype, **frame)
+        for name, (kind, element, width, unit, on) in schema.items():
+            values = tack.empty((0,), tack.vec(width, element) if width else element)
+            if on is not None:
+                space = Values(out, on)
+            else:
+                space = Constant(out) if kind == "cells" else H1(out)
+            out.fields[name] = Field(space, values, unit)
+        if marks is not None:
+            out.ghosts = Ghosts(cells=tack.empty((0,), tack.u8) if marks[0] else None,
+                                points=tack.empty((0,), tack.u8) if marks[1] else None)
+    return out

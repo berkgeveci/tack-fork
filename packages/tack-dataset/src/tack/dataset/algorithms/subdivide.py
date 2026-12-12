@@ -1553,23 +1553,25 @@ def split_by_range(data, field, lower, upper, subdivision, tolerance, fields, cu
 
 def _subdivided_hierarchy(amr, level, fields, level_field):
     """``subdivide`` of each of the hierarchy's boxes, joined box after box
-    (``box_set.appended``), each new cell's level a cell field ``level`` on request;
-    one dataset a rank."""
-    from tack.dataset.box_set import _nothing_cut, appended
+    (``box_set.appended``: one frame, the boxes' marks), each new cell's level a cell
+    field ``level`` on request; one dataset a rank, a rank without boxes an empty one
+    made as the others' are (``box_set.agreed``)."""
+    from tack.dataset.box_set import agreed, appended, field_keys
     from tack.dataset.dataset import Field
     from tack.dataset.partitioned import PartitionedDataSet
     from tack.dataset.spaces import Constant
 
-    carried = None if fields is None else [n for n in fields if n != "level"]
+    keys = field_keys(fields)
+    if level_field and any(amr.world._allgather(any("level" in box.fields
+                                                    for _, box in amr))):
+        raise ValueError("level_field adds a cell field 'level', which the boxes have "
+                         "already: rename theirs, or leave level_field off")
     pieces = []
     for box_level, box in amr:
-        piece = subdivide(box, level, carried)
+        piece = subdivide(box, level, keys)
         if level_field:
             piece.fields["level"] = Field(Constant(piece), tack.full(
-                (piece.num_cells,), box_level, tack.i32))
+                (piece.num_cells,), box_level, tack.i32, device=piece.device))
         pieces.append(piece)
-    out = appended(pieces)
-    if out is None:                     # a rank without boxes: an empty dataset
-        names = None if fields is None else list(fields)
-        out = _nothing_cut(amr.box_set(carried), names)
+    out = agreed(appended(pieces), amr.world)
     return PartitionedDataSet([out], amr.world) if amr.world.size > 1 else out

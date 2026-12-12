@@ -64,7 +64,7 @@ class _FaceHalo:
     sibling's point values (gradients at points)."""
 
     def __init__(self, amr, every, cells, level_start, owner, local, cell_start, device,
-                 point_start):
+                 point_start, stored):
         from tack.dataset._box_pairs import pairs
 
         world = amr.world
@@ -133,7 +133,7 @@ class _FaceHalo:
             k = int(local_index[box])
             nx = int(cells[k][0])
             ny = int(cells[k][1])
-            blo = every[box, 0]
+            blo = stored[box, 0]                # its stored values' corner (ghost layers)
             top = phi[2] if d == 3 else plo[2] + 1
             for z in range(int(plo[2]), int(top)):
                 for y in range(int(plo[1]), int(phi[1])):
@@ -168,10 +168,17 @@ class _LevelCells:
     halo (the box's window ``win_lo``/``win_hi``, from ``halo_start``); and its
     points: ``point_start`` in the box set, else from ``point_halo_start`` in the
     points' halo (the window one more along each axis), at ``origin + index *
-    spacing`` as its own positions are (``origin``/``spacing`` every box's)."""
+    spacing`` as its own positions are (``origin``/``spacing`` every box's).
+
+    A box's values are stored over its grown extent where the hierarchy has ghost
+    layers (``slo``, its stored lower corner in level cells, and ``sext``, its stored
+    cells along each axis, from ``amr._extents``): a box's own indices are taken from
+    ``slo``, and a cell or point of it read from where its storage has it
+    (``stored_cell``, ``point_value``); ``table``'s owned bounds still say which box
+    holds a cell."""
 
     def __init__(self, table, local_of, cell_start, halo, device, point_start, origin,
-                 spacing, dtype):
+                 spacing, dtype, stored):
         def i64(a):
             return tack.array(np.ascontiguousarray(np.asarray(a, np.int64).reshape(-1)),
                               tack.i64)
@@ -181,6 +188,8 @@ class _LevelCells:
         with device:
             self.local = i64(local_of)
             self.cell_start = i64(cell_start)
+            self.slo = i64(stored[:, 0])
+            self.sext = i64(stored[:, 1] - stored[:, 0])
             self.win_lo = i64(halo.win_lo)
             self.win_hi = i64(halo.win_hi)
             self.halo_start = i64(halo.halo_start)
@@ -192,22 +201,28 @@ class _LevelCells:
     @tack.func
     def position(self, j, q0, q1, q2):
         """Box ``j``'s point at level index ``q``, as the box's positions give it."""
-        return [self.origin[3 * j] + (q0 - self.table.lo[3 * j]) * self.spacing[3 * j],
-                self.origin[3 * j + 1] + (q1 - self.table.lo[3 * j + 1]) * self.spacing[3 * j + 1],
-                self.origin[3 * j + 2] + (q2 - self.table.lo[3 * j + 2]) * self.spacing[3 * j + 2]]
+        return [self.origin[3 * j] + (q0 - self.slo[3 * j]) * self.spacing[3 * j],
+                self.origin[3 * j + 1] + (q1 - self.slo[3 * j + 1]) * self.spacing[3 * j + 1],
+                self.origin[3 * j + 2] + (q2 - self.slo[3 * j + 2]) * self.spacing[3 * j + 2]]
+
+    @tack.func
+    def stored_cell(self, j, q0, q1, q2):
+        """Where this rank's box set holds box ``j``'s cell of level index ``q``."""
+        return self.cell_start[j] + (q0 - self.slo[3 * j]) + self.sext[3 * j] * (
+            (q1 - self.slo[3 * j + 1]) + self.sext[3 * j + 1] * (q2 - self.slo[3 * j + 2]))
 
     @tack.func
     def point_value(self, values, halo, j, q0, q1, q2):
         """Box ``j``'s value at its point of level index ``q``: in the box set's
         ``values``, or in the points' ``halo`` (a box of another rank)."""
-        lo0 = self.table.lo[3 * j]
-        lo1 = self.table.lo[3 * j + 1]
-        lo2 = self.table.lo[3 * j + 2]
+        lo0 = self.slo[3 * j]
+        lo1 = self.slo[3 * j + 1]
+        lo2 = self.slo[3 * j + 2]
         at = q0 - q0
         v = values[0]
         if self.local[j] >= 0:
-            px = self.table.hi[3 * j] - lo0 + 1
-            py = self.table.hi[3 * j + 1] - lo1 + 1
+            px = self.sext[3 * j] + 1
+            py = self.sext[3 * j + 1] + 1
             at = self.point_start[j] + (q0 - lo0) + px * ((q1 - lo1) + py * (q2 - lo2))
             v = values[at]
         else:
@@ -312,9 +327,9 @@ def _means_across_faces(faces, cells, global_of, values, halo, out):
                             and ck < faces.grid.cz:
                         at = faces.grid.cell_start[b] + ci + faces.grid.cx * (cj + faces.grid.cy * ck)
                     elif faces.grid.nz > 1 or ck == 0:
-                        q0 = cells.table.lo[3 * g] + ci
-                        q1 = cells.table.lo[3 * g + 1] + cj
-                        q2 = cells.table.lo[3 * g + 2] + ck
+                        q0 = cells.slo[3 * g] + ci
+                        q1 = cells.slo[3 * g + 1] + cj
+                        q2 = cells.slo[3 * g + 2] + ck
                         j = tack.i64(-1)
                         if last >= 0 and cells.table.holds(last, q0, q1, q2, 0) == 1:
                             j = last
@@ -322,12 +337,8 @@ def _means_across_faces(faces, cells, global_of, values, halo, out):
                             j = cells.find(level, q0, q1, q2)
                         if j >= 0:
                             last = j
-                            nx = cells.table.hi[3 * j] - cells.table.lo[3 * j]
-                            ny = cells.table.hi[3 * j + 1] - cells.table.lo[3 * j + 1]
                             if cells.local[j] >= 0:
-                                at = cells.cell_start[j] + (q0 - cells.table.lo[3 * j]) + nx * (
-                                    (q1 - cells.table.lo[3 * j + 1])
-                                    + ny * (q2 - cells.table.lo[3 * j + 2]))
+                                at = cells.stored_cell(j, q0, q1, q2)
                             elif cells.halo_start[j] >= 0:
                                 w0 = cells.win_lo[3 * j]
                                 w1 = cells.win_lo[3 * j + 1]
@@ -362,6 +373,8 @@ class _FaceTables:
         topology = data.topology
         device = data.device
         every = np.concatenate([amr._boxes[level] for level in range(amr.num_levels)])
+        # Where each box's values are stored: its grown extent with ghost layers.
+        stored = np.concatenate([amr._extents[level] for level in range(amr.num_levels)])
         level_start, owner, local = _global_layout(amr)
         cells = topology.box_cells
         starts = topology.cell_start.numpy().astype(np.int64) if len(local) else np.zeros(0, np.int64)
@@ -374,7 +387,7 @@ class _FaceTables:
         point_start = np.full(len(owner), -1, np.int64)
         point_start[local] = pstarts
         self.halo = _FaceHalo(amr, every, cells, level_start, owner, local, starts, device,
-                              pstarts)
+                              pstarts, stored)
         # Every box's origin and spacing, as its positions in the box set have them.
         positions = data.geometry.values
         dtype = data.dtype
@@ -390,7 +403,7 @@ class _FaceTables:
         from tack.dataset._box_table import box_table
 
         self.cells = _LevelCells(box_table(amr, device), local_of, cell_start, self.halo,
-                                 device, point_start, origin, spacing, dtype)
+                                 device, point_start, origin, spacing, dtype, stored)
         with device:
             self.global_of = tack.array(local.astype(np.int64), tack.i64) if len(local) \
                 else tack.zeros((1,), tack.i64)
