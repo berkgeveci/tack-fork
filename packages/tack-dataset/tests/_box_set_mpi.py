@@ -53,6 +53,23 @@ def main():
             sub = next(iter(td.subdivide(fresh, 2, fields=[], level_field=True)))
             assert sub.fields["level"].values.numpy().shape == (sub.num_cells,)
             assert comm.allreduce(sub.num_cells) == td.subdivide(alone, 2, fields=[]).num_cells
+            # A field only rank 0's boxes have: where another rank has boxes, its error is
+            # raised on every rank, none left waiting in the gather of the ranks'
+            # layouts; where no other has any, every rank's part has it.
+            partial = shared(world, d, deal)
+            if world.rank == 0:
+                for _, box in partial:
+                    box.fields["t"] = td.Field(td.Constant(box), box.fields["c"].values)
+            held = len(list(partial)) if world.rank else 0
+            if comm.allreduce(held):
+                try:
+                    td.subdivide(partial, 1, fields=["t"])
+                except KeyError:
+                    pass
+                else:
+                    raise AssertionError("subdivide of a field rank 0 alone has did not fail")
+            else:
+                assert "t" in next(iter(td.subdivide(partial, 1, fields=["t"]))).fields
             amr = shared(world, d, deal)
             boxes = [box for _, box in amr]
             out = td.threshold(amr, "c", 1.0, 3.5)
@@ -121,6 +138,26 @@ def main():
             for part in comm.allgather(at_points(amr)):
                 every.update(part)
             assert every == at_points(alone), (d, deal)
+            # With a ghost layer, the halo's windows are around each receiver's stored
+            # (grown) box: gradients at points and projections over the ranks are one
+            # process's, ghost points too.
+            grown, grown_alone = td.ghost_cells(amr, 1), td.ghost_cells(alone, 1)
+            for run in (lambda h: td.gradients(h, "p", at="points").values.numpy(),
+                        lambda h: td.project(h, "c", td.H1).values.numpy()):
+                def per_box(h, run=run):
+                    values, out, at = run(h), {}, 0
+                    for level, b in h:
+                        out[(level, tuple(b.topology.offset))] = values[
+                            at:at + b.num_points].tolist()
+                        at += b.num_points
+                    return out
+                every = {}
+                for part in comm.allgather(per_box(grown)):
+                    every.update(part)
+                theirs = per_box(grown_alone)
+                for key, values in every.items():
+                    np.testing.assert_allclose(values, theirs[key], rtol=1e-5, atol=1e-5,
+                                               err_msg=str((d, deal, key)))
             # Gradients at the cells: each rank's boxes' own.
             grads = td.gradients(amr, "p").values.numpy()
             mine_boxes = [b for _, b in amr]

@@ -476,8 +476,8 @@ def _of_hierarchy(algorithm, data, first, args, fields, level, level_field):
     from tack.dataset.box_set import field_keys, needed
     from tack.dataset.partitioned import PartitionedDataSet
 
+    fields = field_keys(fields)             # once: an iterator would be read twice
     names = needed(data, first, fields)
-    fields = field_keys(fields)
     if level_field:
         if names is not None and "level" not in names:
             names = [*names, "level"]

@@ -24,3 +24,9 @@
   point's gradient was wrong): they are now the one grid's.
 - `box_set(level_field=True)` of boxes that have a field `level` refuses it,
   naming the clash, where it replaced theirs.
+- A hierarchy's box set places a box with an origin of its own where it is, in
+  the set's frame: filters over it (`mask`, `tetrahedralize`, the cuts) put such a
+  box over the first's.
+- Gradients at points and projections of a hierarchy with ghost layers over MPI
+  ranks read around each box's grown extent from its neighbours on other ranks,
+  where they read around its own and missed values at the grown faces.

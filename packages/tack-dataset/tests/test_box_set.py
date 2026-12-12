@@ -908,3 +908,48 @@ def test_a_subdivided_hierarchys_levels_are_on_its_boxes_device():
               for level, h in zip(SPECS[2], (1.0, 0.5, 0.25))]
     out = td.subdivide(amr_of(levels, [2, 2]), 2, fields=[], level_field=True)
     assert out.fields["level"].values._device.memory_domain == ("cpu", 1)
+
+
+@pytest.mark.parametrize("d", [2, 3])
+def test_box_sets_of_boxes_at_other_origins_keep_their_places(d):
+    """A box with an origin of its own is moved into the set's frame (its corner plus
+    the two origins' difference, in double precision): ``mask``, ``mask_points`` and
+    ``tetrahedralize`` give its cells where the box alone has them, not over the
+    first box's."""
+    first = image((0,) * d, (2,) * d, 1.0)
+    second = image((2,) + (0,) * (d - 1), (2,) * d, 1.0).rebased((2.0, 0.0, 0.0))
+    amr = amr_of([[first, second]])
+    runs = [lambda x: td.mask(x, 1, fields=[]), lambda x: td.mask_points(x, 1, fields=[])]
+    if d == 3:
+        runs.append(lambda x: td.tetrahedralize(x, fields=[]))
+    for run in runs:
+        out = run(amr)
+        assert out.world_positions()[:, 0].max() == pytest.approx(4.0)
+        np.testing.assert_allclose(np.unique(out.world_positions(), axis=0), np.unique(
+            np.concatenate([run(b).world_positions() for b in (first, second)]), axis=0))
+
+
+def test_hierarchy_field_keys_are_kept_whole_and_read_once():
+    """A field asked for by ``(name, space)`` -- a point and a cell field both ``p`` --
+    is the one of that space; an iterator of fields is read once, not emptied by a
+    first pass."""
+    amr = hierarchy(2)
+    for _, box in amr:
+        box.fields[("p", td.Constant)] = td.Field(td.Constant(box), box.fields["c"].values)
+    out = td.mask_points(amr, 1, fields=("p", td.H1))
+    assert [k if isinstance(k, str) else k[0] for k in out.fields] == ["p"]
+    assert td.mask(amr, 1, fields=iter(["c"])).fields.keys() == td.mask(amr, 1,
+                                                                         fields=["c"]).fields.keys()
+    assert "c" in td.mask(amr, 1, fields=iter(["c"])).fields
+
+
+def test_a_level_field_added_after_the_box_set_is_refused_with_level_field():
+    """The clash is checked against the boxes' fields when asked, not the fields they
+    had when their box set was first made."""
+    amr = hierarchy(2)
+    amr.box_set([])
+    for _, box in amr:
+        box.fields["level"] = td.Field(td.Constant(box), tack.full((box.num_cells,), 77, tack.i32))
+    assert set(td.mask(amr, 1, fields=["level"]).fields["level"].values.numpy().tolist()) == {77}
+    with pytest.raises(ValueError, match="'level'"):
+        td.mask(amr, 1, fields=["level"], level_field=True)

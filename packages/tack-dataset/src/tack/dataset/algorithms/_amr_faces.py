@@ -55,8 +55,9 @@ def _global_layout(amr):
 class _FaceHalo:
     """What a rank reads of other ranks' boxes, made once (collective) and kept on the
     hierarchy: for each box of another rank at the same level as one of this rank's
-    that it meets when grown by a cell, the part of it within that cell (``win_lo``,
-    ``win_hi``, in its level's cells) and where its cells start in the halo
+    whose stored box (its grown extent, with ghost layers) it meets when grown by a
+    cell, the part of the other's own cells within that (``win_lo``, ``win_hi``, in
+    its level's cells) and where its cells start in the halo
     (``halo_start``, -1 for a box with none); and for each other rank, the rows of
     this rank's cells it sends, as ``(starts, counts)`` among this rank's box set's
     cells, x fastest. The same for the points of those cells (``point_sends``,
@@ -88,17 +89,21 @@ class _FaceHalo:
                 continue
             base = int(level_start[level])
             grow = np.where(live, 1, 0)
+            # A receiver reads around its stored box (its grown extent, with ghost
+            # layers) by a cell, from what a donor owns.
+            slo = amr._extents[level][:, 0]
+            shi = amr._extents[level][:, 1]
             with device:
-                found = pairs(np.stack([lo - grow, hi + grow], axis=1), np.stack([lo, hi], axis=1),
-                              d, closed=False, distinct=True)
+                found = pairs(np.stack([slo - grow, shi + grow], axis=1),
+                              np.stack([lo, hi], axis=1), d, closed=False, distinct=True)
             if not found.count:
                 continue
             a = found.first.numpy().astype(np.int64) + base
             b = found.second.numpy().astype(np.int64) + base
             across = owner[a] != owner[b]
             a, b = a[across], b[across]
-            part_lo = np.maximum(every[a, 0] - grow, every[b, 0])
-            part_hi = np.minimum(every[a, 1] + grow, every[b, 1])
+            part_lo = np.maximum(stored[a, 0] - grow, every[b, 0])
+            part_hi = np.minimum(stored[a, 1] + grow, every[b, 1])
             for ai, bi, plo, phi in zip(a, b, part_lo, part_hi):
                 key = (int(owner[ai]), int(bi))
                 if key[0] == me:
