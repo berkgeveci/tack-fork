@@ -473,7 +473,7 @@ def _of_hierarchy(algorithm, data, first, args, fields, level, level_field):
     """``algorithm`` of an AMR hierarchy ``data``: of its box set (``level``'s boxes;
     with ``level_field`` each output cell's level), reading or carrying ``first`` (a
     field's name, or None) and ``fields``; over MPI ranks one dataset a rank."""
-    from tack.dataset.box_set import field_keys, needed
+    from tack.dataset.box_set import box_set, field_keys, needed
     from tack.dataset.partitioned import PartitionedDataSet
 
     fields = field_keys(fields)             # once: an iterator would be read twice
@@ -483,7 +483,8 @@ def _of_hierarchy(algorithm, data, first, args, fields, level, level_field):
             names = [*names, "level"]
         if fields is not None and "level" not in fields:
             fields = [*fields, "level"]
-    out = algorithm(data.box_set(names, level, level_field), *args, fields=fields)
+    out = algorithm(box_set(data, names, level, level_field, _collective=True), *args,
+                    fields=fields)
     return PartitionedDataSet([out], data.world) if data.world.size > 1 else out
 
 

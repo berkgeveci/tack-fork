@@ -225,10 +225,12 @@ class AMRDataSet:
         # The same boxes make the same set; what a rank without boxes knows of the
         # fields gains this one.
         parts = _parts(self)
-        schema = dict(parts[5])
-        schema[name] = (on, arrays.dtype_of(values), arrays.width_of(values), field.unit,
-                        on if isinstance(space, Values) else None)
-        out._box_set_parts = {None: (*parts[:5], schema)}
+        entry = (name, on, arrays.dtype_of(values), arrays.width_of(values), field.unit,
+                 on if isinstance(space, Values) else None)
+        # A field of that name in the same kind of space is replaced, as on the boxes.
+        schema = [e for e in parts[5] if not (e[0] == name and e[1] == on
+                                              and (e[5] is None) == (entry[5] is None))]
+        out._box_set_parts = {None: (*parts[:5], [*schema, entry])}
         out.levels = tuple(PartitionedDataSet(pieces, self.world) for pieces in levels)
         return out
 

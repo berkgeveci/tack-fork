@@ -23,7 +23,11 @@
   its grown one, so values across box faces were other points' (in 3D every
   point's gradient was wrong): they are now the one grid's.
 - `box_set(level_field=True)` of boxes that have a field `level` refuses it,
-  naming the clash, where it replaced theirs.
+  naming the clash, where it replaced theirs. A filter of a hierarchy over MPI
+  ranks finds the clash, and the fields a rank without boxes makes, from what the
+  boxes have when it runs, not when their box set was first made.
+- A hierarchy whose boxes have a point field and a cell field of one name runs
+  over MPI ranks: what a box set tells other ranks of its fields could not be sent.
 - A hierarchy's box set places a box with an origin of its own where it is, in
   the set's frame: filters over it (`mask`, `tetrahedralize`, the cuts) put such a
   box over the first's.

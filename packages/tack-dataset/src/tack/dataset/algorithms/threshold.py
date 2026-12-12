@@ -72,12 +72,14 @@ def threshold(data, field, lower, upper, all_points=True, fields=None, subdivisi
     from tack.dataset.amr import AMRDataSet
 
     if isinstance(data, AMRDataSet):
+        from tack.dataset.box_set import box_set, field_keys
         from tack.dataset.partitioned import PartitionedDataSet
 
+        fields = field_keys(fields)             # one name is a field, not its letters
         if level_field and fields is not None and "level" not in fields:
             fields = [*fields, "level"]
-        out = threshold(data.box_set(level=level, level_field=level_field), field, lower,
-                        upper, all_points, fields, subdivision, tolerance)
+        out = threshold(box_set(data, None, level, level_field, _collective=True), field,
+                        lower, upper, all_points, fields, subdivision, tolerance)
         return PartitionedDataSet([out], data.world) if data.world.size > 1 else out
     if level is not None or level_field:
         raise ValueError("level and level_field are for an AMRDataSet")

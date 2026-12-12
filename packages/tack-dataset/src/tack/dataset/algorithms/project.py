@@ -457,7 +457,9 @@ def project(data, field, space, *, average="integral", level=None):
     if isinstance(data, AMRDataSet):
         amr = data
         names = [field] if isinstance(field, str) else []
-        data = amr.box_set(names, level)
+        from tack.dataset.box_set import box_set
+
+        data = box_set(amr, names, level, _collective=True)
         if isinstance(space, type):
             space = space(data)
         elif space.topology is not data.topology:
@@ -474,7 +476,7 @@ def project(data, field, space, *, average="integral", level=None):
 
             # One level: only its boxes' points computed, its cells' neighbours read
             # in the whole box set.
-            whole = amr.box_set(names) if level is not None else data
+            whole = box_set(amr, names, _collective=True) if level is not None else data
             values = face_means(amr, whole, _field(whole, field).values, level)
             return Field(space, values, source.unit)
         return project(data, field, space, average=average)

@@ -70,6 +70,31 @@ def main():
                     raise AssertionError("subdivide of a field rank 0 alone has did not fail")
             else:
                 assert "t" in next(iter(td.subdivide(partial, 1, fields=["t"]))).fields
+            # A box set made once is this rank's after: one rank asking for it with
+            # level_field (its own check of the clash) waits for no other.
+            cached = shared(world, d, deal)
+            cached.box_set([])
+            if world.rank == 0:
+                cached.box_set([], level_field=True)
+            comm.Barrier()
+            # A field added to every box after the box set was made: a filter's ranks say
+            # what their boxes have now, so a rank without boxes makes it too.
+            for _, box in cached:
+                box.fields["temp"] = td.Field(td.H1(box), box.fields["p"].values)
+            assert "temp" in next(iter(td.mask_points(cached, 1, fields="temp"))).fields
+            # A point field and a cell field of one name travel between ranks (the
+            # schema is plain data) and are told apart.
+            both = shared(world, d, deal)
+            for _, box in both:
+                box.fields[("p", td.Constant)] = td.Field(td.Constant(box),
+                                                          box.fields["c"].values)
+            kept = next(iter(td.mask_points(both, 1, fields=("p", td.H1)))).fields
+            assert [k if isinstance(k, str) else k[0] for k in kept] == ["p"]
+            for run in (lambda h: td.mask(h, 1), lambda h: td.subdivide(h, 1)):
+                kinds = {type(f.space).__name__ for k, f in
+                         next(iter(run(both))).fields.items() if (k if isinstance(
+                             k, str) else k[0]) == "p"}
+                assert kinds == {"Constant", "H1"}, kinds
             amr = shared(world, d, deal)
             boxes = [box for _, box in amr]
             out = td.threshold(amr, "c", 1.0, 3.5)

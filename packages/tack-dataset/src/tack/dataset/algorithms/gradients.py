@@ -985,7 +985,10 @@ def gradients(data, field, at="cells", level=None):
             from tack.dataset.algorithms._amr_point_gradients import point_gradients
 
             # One level: only its boxes' points computed, neighbours read in the whole.
-            whole = amr.box_set([field]) if level is not None else data
+            from tack.dataset.box_set import box_set
+
+            whole = (box_set(amr, [field], _collective=True) if level is not None
+                     else data)
             values = point_gradients(amr, whole, _field(whole, field).values, level)
             unit = units.derived(units.delta(source.unit), (data.unit, -1))
             return Field(Values(data, "points"), values, unit)
