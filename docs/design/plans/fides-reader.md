@@ -1,6 +1,6 @@
 # Reading Fides data
 
-**Status: proposed.** No issue yet, 2026-12-15.
+**Status: in progress.** No issue yet, 2026-12-15.
 
 ## Summary
 
@@ -55,7 +55,8 @@ Both stages share one conversion: the VTK reader converts through
   `CartesianProduct`, point data as `H1` fields, cell data as `Constant` fields,
   `vtkGhostType` as ghost marks, VTK's implicit arrays kept implicit, a
   partitioned dataset as a `PartitionedDataSet` and a collection as a `dict`.
-- **Tack's pipeline data object** (`vtkTackFEData`, on `vtkExternalDataObject`),
+- **Tack's pipeline data object** (`vtkTackFEData`, since renamed `vtkTackMeshData`, on
+  `vtkPythonDataObject`),
   on `interop/paraview-fe-data`, unmerged. Stage 2 needs it.
 
 ## Stage 1: `tack.interop.fides`
@@ -170,33 +171,40 @@ as `vtk_to_dataset`'s does.
 
 ## Stage 2: the VTK reader
 
-A Python VTK algorithm, `tack.interop.vtk.FidesReader`, in tack-dataset with the
+A Python VTK algorithm, `tack.interop.vtk.fides_reader.TackFidesReader`, in tack-dataset with the
 other wrappers, and so in the ParaView plugin.
 
 - It reads through stage 1's `Reader`, and gives VTK's pipeline what
   `vtkFidesReader` gives it: `TIME_STEPS` and `TIME_RANGE`, the fields to
   choose from, the pieces of `UPDATE_PIECE_NUMBER` (Fides' block selection),
   VTK's global controller's communicator as its `world`.
-- **D8. What it gives.** A native VTK dataset where the data has nothing above
-  order 1 (every regular IR, and a finite-element one whose fields are all
-  `H1` of order 1 or `Constant`), converted from the Tack dataset by
-  `dataset_to_vtk(copy=False)`; `vtkTackFEData` otherwise. *Recommended*: the rule Tack's
-  wrappers follow for their outputs, so a reader's output is what a Tack
-  filter's would be. The alternative, always `vtkTackFEData` for a
-  finite-element model, makes users add a conversion for data VTK can hold.
-- **D9. Native output through Tack.** Native VTK datasets are made from Tack's,
-  not from the IR by another path. *Recommended*: one conversion to keep. To
-  measure before the stage lands: whether `dataset_to_vtk(copy=False)` shares every array
-  `to_dataset` shared (implicit ones included), so that the reader copies no
-  more than `vtkFidesReader` does.
-- **D10. The output's type** is known only once the data model is read (a
-  `finite_element` model above order 1, or not). `RequestDataObject` reads the
-  data model and its metadata, which Fides does without reading arrays.
+- **D8. What it gives.** *Decided (2026-12-15), as it came out:* the data
+  model says. A regular model gives VTK's data (a `vtkPartitionedDataSet`, or a
+  `vtkPartitionedDataSetCollection` for `datasets[]`, each dataset named); a
+  finite-element model gives a `vtkTackMeshData`, whatever its orders. This is
+  the rule Tack's wrappers came to follow meanwhile ("Tack's data in, Tack's data
+  out": a filter's output is of its input's kind), so a reader's output is what a
+  filter of it gives; `FromMeshData` makes VTK cells. The recommendation above it
+  (VTK's data where nothing is above order 1) would have made the output's type
+  depend on the data, not known before reading it. Several finite-element
+  datasets are refused for now: a `vtkTackMeshData` holds one dataset.
+- **D9. Native output through Tack.** Native VTK datasets are made from Tack's
+  by `dataset_to_vtk(copy=False)`. *Measured (2026-12-15):* points, fields and
+  explicit cells' connectivity are Fides' memory in VTK's arrays, and uniform
+  points a `vtkImageData`. Cells of one shape had their connectivity copied (an
+  implicit offsets array beside a stored connectivity took the copying path);
+  `dataset_to_vtk` now shares an int64 connectivity beside VTK's affine
+  offsets.
+- **D10. The output's type** is the data model's, read from its JSON without
+  reading any data (`is_finite_element`: a `finite_element` top-level key or
+  `datasets[]` entry, as Fides reads it). A BP file's own data model is never a
+  finite-element one: Fides' writer does not write cell blocks.
 - `vtkFidesReader` stays: VTK and ParaView without Python or without Tack, and
   C++ applications, still need it. Where both are present, ParaView asks which
   reader to use; the Tack reader's `CanReadFile` claims only what it reads.
 
-Stage 2 waits for `vtkTackFEData` to land.
+`vtkTackFEData` became `vtkTackMeshData` (`tack.interop.vtk.mesh_data`), on VTK
+master's `vtkPythonDataObject`; the reader is `tack.interop.vtk.fides_reader`.
 
 ## Pull requests
 
@@ -208,7 +216,8 @@ Stage 2 waits for `vtkTackFEData` to land.
 3. Finite-element IR: the prototype brought to tack-dataset
    (`from_cell_blocks`, `cell_block_values`), then sets, ghosts and global ids,
    and array descriptors.
-4. The VTK reader (after `vtkTackFEData`), with its ParaView plugin entry.
+4. The VTK reader (with `vtkTackMeshData` brought from `interop/python-data-object`);
+   its ParaView plugin entry later, with the plugin.
 
 CI: the Fides tests skip without the `fides` module, as the VTK tests skip
 without `vtk`, until the bindings are on PyPI; until then they run where Fides is

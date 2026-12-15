@@ -254,6 +254,10 @@ each will do is `docs/design/plans/field-quantities.md`.
 
 ::: tack.interop.vtk.algorithms
 
+::: tack.interop.vtk.mesh_data
+
+::: tack.interop.vtk.fides_reader
+
 ::: tack.interop.mfem
 
 ::: tack.interop.fides

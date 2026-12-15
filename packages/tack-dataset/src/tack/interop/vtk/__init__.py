@@ -2905,6 +2905,14 @@ def _vtk_cells(offsets, connectivity, share=False):
         typed = vtkTypeInt32Array if offsets.dtype == tack.i32 else vtkTypeInt64Array
         return vtkCellArray(offsets=typed(_host_values(offsets)),
                             connectivity=typed(_host_values(connectivity)))
+    from tack.arrays import CountingArray
+
+    if (share and isinstance(offsets, CountingArray) and _stored_on_host(connectivity)
+            and connectivity.dtype == tack.i64):
+        # Cells of one size (a reader's single-type cells): VTK's affine offsets, which
+        # are int64, beside the connectivity's own int64 memory.
+        return vtkCellArray(offsets=_to_vtk_ids(offsets),
+                            connectivity=vtkTypeInt64Array(_host_values(connectivity)))
     return vtkCellArray(offsets=_to_vtk_ids(offsets), connectivity=_to_vtk_ids(connectivity))
 
 

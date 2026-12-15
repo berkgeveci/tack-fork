@@ -17,3 +17,13 @@
   `L2` (one order or an order per cell), `Constant` and point or cell values,
   with units; a curved geometry; ghost marks, global ids and point, cell and
   face sets. Fides' array descriptors become Tack's implicit arrays.
+- `tack.interop.vtk.fides_reader.TackFidesReader`: Fides data in a VTK pipeline,
+  read through `tack.interop.fides`. A regular data model gives VTK's data (a
+  `vtkPartitionedDataSet`, or a named `vtkPartitionedDataSetCollection`), sharing
+  Fides' arrays; a finite-element one gives a `vtkTackMeshData`. Time steps,
+  pieces and an array selection, as VTK's readers have them.
+
+### Fixed
+
+- `dataset_to_vtk(copy=False)` shares the connectivity of cells of one size
+  (implicit offsets beside an int64 connectivity) rather than copying it.

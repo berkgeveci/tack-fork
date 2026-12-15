@@ -691,6 +691,30 @@ total = (dg >> Integrate(fields=["u_dg"]))()       # the L2 field, exactly
 grid = (dg >> FromMeshData())()      # an unstructured grid of Lagrange cells, with "u"
 ```
 
+## Read Fides data
+
+[Fides](https://gitlab.kitware.com/vtk/fides) reads simulation data (ADIOS2 files
+and streams, in-memory Conduit nodes) through a JSON data model.
+`TackFidesReader` (`tack.interop.vtk.fides_reader`) reads it into a pipeline
+through `tack.interop.fides` and Fides' Python bindings. A regular data model
+gives VTK's data, a `vtkPartitionedDataSet` (a `vtkPartitionedDataSetCollection`
+for one with `datasets[]`), sharing Fides' arrays; a finite-element one gives a
+`vtkTackMeshData`, which Tack's filters take whole and `FromMeshData` turns into
+VTK cells. Steps are time steps, a piece request reads that piece's share of the
+blocks, and the array selection picks the fields:
+
+```python
+from tack.interop.vtk.algorithms import Contour, FromMeshData
+from tack.interop.vtk.fides_reader import TackFidesReader
+
+reader = TackFidesReader()
+reader.SetFileName("model.json")
+reader.SetDataSourcePath("mesh", "run.bp")
+surface = (reader >> Contour(field="t", value=[0.5]) >> FromMeshData())()
+```
+
+VTK's own `vtkFidesReader` reads regular data models without Python or Tack.
+
 ## Details
 
 - **`L2` geometry.** A dataset whose geometry is an `L2` field, with
