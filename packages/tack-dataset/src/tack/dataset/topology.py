@@ -450,6 +450,14 @@ class _Topology:
         """Whether cells without a reference element -- polyhedra or polygons --
         stand beside shaped cells: what an algorithm goes group by group for."""
         return self.has_polyhedra
+
+    def __repr__(self):
+        return f"{type(self).__name__}({self.num_cells} cells, {self.num_points} points)"
+
+    def __str__(self):
+        from tack.dataset._describe import describe
+
+        return describe(self)
     #: The last `CellLocator` made for this topology's cells without one given
     #: (`locator.cached_locator`), for whatever geometry it was made from.
     _locator = None

@@ -119,6 +119,7 @@ __all__ = [
     "FeatureEdges",
     "FiniteDifferences",
     "FlowQuantities",
+    "FromMeshData",
     "GenerateGlobalIds",
     "GhostCells",
     "GhostPoints",
@@ -161,6 +162,7 @@ __all__ = [
     "Threshold",
     "ThresholdPoints",
     "TimeDerivative",
+    "ToMeshData",
     "Transform",
     "Triangulate",
     "Tubes",
@@ -183,6 +185,7 @@ from vtkmodules.vtkCommonDataModel import (
     vtkPartitionedDataSet,
     vtkPartitionedDataSetCollection,
     vtkUniformGridAMR,
+    vtkUnstructuredGrid,
 )
 from vtkmodules.vtkCommonExecutionModel import vtkAlgorithm
 
@@ -320,6 +323,16 @@ def _as_dataset(vtk_data, device=None, world=None):
 
     if isinstance(device, str):
         device = tack.device(device)
+    if _is_mesh_data(vtk_data):
+        # Held as it is: nothing to convert, and what its topology derived kept. The
+        # time VTK gave it (a source stamping DATA_TIME_STEP) where the dataset has
+        # none, as a conversion takes it.
+        from tack.interop.vtk import _stamp
+
+        info = vtk_data.GetInformation()
+        if vtk_data.dataset is not None and info.Has(_time_key()):
+            _stamp(vtk_data.dataset, info.Get(_time_key()))
+        return vtk_data.on(device)
     if isinstance(vtk_data, vtkOverlappingAMR):
         return _as_hierarchy(vtk_data, device, world)
     if isinstance(vtk_data, vtkPartitionedDataSet):
@@ -368,6 +381,19 @@ def _image_in_f32(image):
                      **data._frame())
     narrow._ghosts_lost = data._ghosts_lost
     return narrow
+
+
+def _mesh_class():
+    """``vtkTackMeshData``, or ``None`` in a VTK without ``vtkPythonDataObject``."""
+    from tack.interop.vtk.mesh_data import vtkTackMeshData
+
+    return vtkTackMeshData
+
+
+def _is_mesh_data(vtk_data):
+    """Whether ``vtk_data`` is a ``vtkTackMeshData``."""
+    kind = _mesh_class()
+    return kind is not None and isinstance(vtk_data, kind)
 
 
 def _as_hierarchy(vtk_amr, device, world):
@@ -955,6 +981,9 @@ class TackAlgorithm(VTKPythonAlgorithmBase):
         info.Set(vtkAlgorithm.INPUT_REQUIRED_DATA_TYPE(), _INPUT_TYPES[0])
         for kind in _INPUT_TYPES[1:]:
             info.Append(vtkAlgorithm.INPUT_REQUIRED_DATA_TYPE(), kind)
+        if _mesh_class() is not None:
+            # Matched by IsA, which a vtkPythonDataObject answers for its Python class.
+            info.Append(vtkAlgorithm.INPUT_REQUIRED_DATA_TYPE(), "vtkTackMeshData")
         if port in self.AMR_PORTS:
             # A partitioned collection already, in VTK's model: named for what it is.
             info.Append(vtkAlgorithm.INPUT_REQUIRED_DATA_TYPE(), "vtkOverlappingAMR")
@@ -987,8 +1016,9 @@ class TackAlgorithm(VTKPythonAlgorithmBase):
                 self._check_amr(self.GetInputData(inInfo, port, i), port)
 
     def _output_type(self, input):
-        """The VTK class of the output for ``input``, a dataset or a partitioned
-        dataset (trees keep their type)."""
+        """The VTK class of the output for ``input``, a VTK dataset or a partitioned
+        dataset (trees keep their type; a ``vtkTackMeshData`` gives one,
+        ``RequestDataObject``)."""
         import vtkmodules.vtkCommonDataModel as dm
 
         if isinstance(input, vtkOverlappingAMR):
@@ -1013,6 +1043,10 @@ class TackAlgorithm(VTKPythonAlgorithmBase):
                     else dm.vtkUnstructuredGrid)
         return getattr(dm, self.OUTPUT)
 
+    #: Whether a ``vtkTackMeshData`` input gives a ``vtkTackMeshData`` (every filter of
+    #: datasets but ``FromMeshData``): Tack's data stay Tack's, whatever their orders.
+    KEEPS_MESH_DATA = True
+
     def _gives_polydata(self, input):
         """Whether the output for ``input`` (a dataset, or a partitioned dataset's first
         partition) is ``vtkPolyData``: a filter of points, lines and surfaces, or one
@@ -1031,7 +1065,11 @@ class TackAlgorithm(VTKPythonAlgorithmBase):
         input = self.GetInputData(inInfo, 0, 0)
         if input is None:
             return 0
-        if isinstance(input, vtkOverlappingAMR) and 0 in self.AMR_PORTS:
+        # The output's type follows from the input's type and the parameters alone:
+        # the input has no data yet. Tack's data in, Tack's data out.
+        if _is_mesh_data(input) and self.KEEPS_MESH_DATA:
+            kind = _mesh_class()
+        elif isinstance(input, vtkOverlappingAMR) and 0 in self.AMR_PORTS:
             kind = self._output_type(input)
         elif isinstance(input, vtkOverlappingAMR) and self.BY_BOX:
             kind = self._amr_output_type()
@@ -1171,11 +1209,29 @@ class TackAlgorithm(VTKPythonAlgorithmBase):
         """The filter's result for one unit: a dataset, a partitioned dataset or an AMR
         hierarchy."""
         from tack.dataset import AMRDataSet
-        from tack.interop.vtk import dataset_to_vtk
 
         result = self.execute(self._dataset(vtk_data, self.device))
         if isinstance(result, AMRDataSet):
             return _amr_output(vtk_data, result)
+        return self._as_output(vtk_data, result)
+
+    def _as_output(self, vtk_data, result):
+        """``result``, the Tack dataset (or pieces) made from ``vtk_data``, as the
+        output: a ``vtkTackMeshData`` of it for a ``vtkTackMeshData`` input, else a VTK
+        dataset of the type ``_output_type`` chose. A higher-order clip or threshold of
+        a VTK dataset (VTK's higher-order cells) gives two parts, the cells kept whole
+        and the cut ones: one unstructured grid of both, the whole ones still VTK's
+        higher-order cells."""
+        from tack.dataset import PartitionedDataSet
+        from tack.interop.vtk import dataset_to_vtk
+
+        if _is_mesh_data(vtk_data):
+            return _mesh_class()(result)
+        if (isinstance(result, PartitionedDataSet)
+                and not isinstance(vtk_data, vtkPartitionedDataSet)
+                and self._output_type(vtk_data) is not vtkPartitionedDataSet):
+            return _joined([dataset_to_vtk(part, copy=False, higher_order=True)
+                            for part in result])
         out = dataset_to_vtk(result, copy=False)
         return _as_polydata(out) if self._gives_polydata(vtk_data) else out
 
@@ -1269,6 +1325,28 @@ def _without_tracebacks(error, seen=None):
     return error
 
 
+def _joined(parts):
+    """VTK datasets as one unstructured grid: their points and cells one after
+    another (none merged; ghost marks kept), the arrays all of them have, the first
+    one's time. A lone unstructured grid is itself, sharing what it shares."""
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter
+
+    if len(parts) == 1 and isinstance(parts[0], vtkUnstructuredGrid):
+        return parts[0]
+    if not parts:
+        return vtkUnstructuredGrid()
+    append = vtkAppendFilter()
+    for part in parts:
+        append.AddInputData(part)
+    append.Update()
+    out = append.GetOutput()
+    first = parts[0].GetInformation()
+    if first.Has(vtkDataObject.DATA_TIME_STEP()):
+        out.GetInformation().Set(vtkDataObject.DATA_TIME_STEP(),
+                                 first.Get(vtkDataObject.DATA_TIME_STEP()))
+    return out
+
+
 def _set_output(algorithm, output, result):
     """Make ``output`` ``result``, a VTK dataset of its type."""
     if not result.IsA(output.GetClassName()):
@@ -1300,7 +1378,7 @@ class _FieldAlgorithm(TackAlgorithm):
         levels = [[] for _ in range(amr.num_levels)]
         whole = True
         for (level, index, block), (_, box) in zip(_blocks(vtk_amr), amr):
-            one, kept = self._with_fields(block, box)
+            one, kept = self._with_fields(block, box, self.new_fields(box))
             out.SetDataSet(level, index, one)
             levels[level].append(kept)
             whole &= kept is not None
@@ -1310,19 +1388,28 @@ class _FieldAlgorithm(TackAlgorithm):
         return out
 
     def _unit(self, vtk_data):
+        from tack.dataset import PartitionedDataSet
+
         data = self._dataset(vtk_data, self.device)
+        pieces = list(data) if isinstance(data, PartitionedDataSet) else [data]
+        new = [self.new_fields(piece) for piece in pieces]
+        made = [self._with_new_fields(piece, fields) for piece, fields in zip(pieces, new)]
+        whole = (PartitionedDataSet(made, world=data.world)
+                 if isinstance(data, PartitionedDataSet) else made[0])
+        if _is_mesh_data(vtk_data):
+            return _mesh_class()(whole)
         if isinstance(vtk_data, vtkPartitionedDataSet):
             # Iterating a partitioned dataset gives its non-empty partitions, the
             # pieces vtk_to_dataset made, in order.
             out = vtk_data.NewInstance()
-            for block, piece in zip(vtk_data, data):
-                one, kept = self._with_fields(block, piece)
+            for block, piece, fields in zip(vtk_data, pieces, new):
+                one, kept = self._with_fields(block, piece, fields)
                 out.append(one)
                 # Appended as it is: the output's partition is this object.
                 if kept is not None:
                     _remember(one, kept)
             return out
-        out, kept = self._with_fields(vtk_data, data)
+        out, kept = self._with_fields(vtk_data, data, new[0])
         if kept is not None:
             _remember(out, kept)
         return out
@@ -1338,9 +1425,9 @@ class _FieldAlgorithm(TackAlgorithm):
             # The output is a new object over the same arrays: the same Tack dataset.
             _remember(output, kept[1][None])
 
-    def _with_fields(self, block, piece):
-        """A new VTK dataset of ``block``'s structure and arrays, and the fields
-        computed on ``piece``, its Tack dataset, added to it; and the Tack dataset
+    def _with_fields(self, block, piece, fields):
+        """A new VTK dataset of ``block``'s structure and arrays, and ``fields``, the
+        fields computed on ``piece``, its Tack dataset, added to it; and the Tack dataset
         of that, ``piece`` with the fields on the same topology (and so what was
         derived from it), or ``None`` where a fresh conversion would differ: a new
         name a field of ``piece`` already has."""
@@ -1349,14 +1436,14 @@ class _FieldAlgorithm(TackAlgorithm):
 
         out = block.NewInstance()
         out.ShallowCopy(block)
-        fields = self.new_fields(piece)
         for name, field in fields.items():
             space = field.space
             on_points = isinstance(space, H1) or (isinstance(space, Values)
                                                   and space.on == "points")
             if not on_points and not (isinstance(space, Constant)
                                       or (isinstance(space, Values) and space.on == "cells")):
-                raise TypeError(f"{name!r} is on {space!r}, which VTK keeps nowhere")
+                raise TypeError(f"{name!r} is on {space!r}, which VTK keeps nowhere: give "
+                                "the filter a vtkTackMeshData (ToMeshData) to keep it")
             attributes = out.point_data if on_points else out.cell_data
             values, share = _vtk_values_of(block, piece, field, name) if on_points else \
                 (field.values, True)
@@ -1368,6 +1455,17 @@ class _FieldAlgorithm(TackAlgorithm):
                        sets=piece.sets, ghosts=piece.ghosts, global_ids=piece.global_ids,
                        **piece._frame())
         return out, kept
+
+    def _with_new_fields(self, piece, new):
+        """``piece`` with ``new``, the fields computed on it, on the same topology: all
+        of them, in any space, for a vtkTackMeshData to hold as it is."""
+        from tack.dataset import DataSet
+
+        fields = dict(piece.fields)
+        for name, field in new.items():
+            fields[name] = field
+        return DataSet(piece.topology, piece.geometry, fields=fields, sets=piece.sets,
+                       ghosts=piece.ghosts, global_ids=piece.global_ids, **piece._frame())
 
     def new_fields(self, data):
         if self.FUNCTION is None:
@@ -1900,11 +1998,9 @@ class Probe(TackAlgorithm):
 
     def _unit(self, vtk_data):
         import tack.dataset as td
-        from tack.interop.vtk import dataset_to_vtk
 
         where = self._dataset(vtk_data, self._where_device)
-        out = dataset_to_vtk(td.probe(self._source, where, **self.arguments()), copy=False)
-        return _as_polydata(out) if self._gives_polydata(vtk_data) else out
+        return self._as_output(vtk_data, td.probe(self._source, where, **self.arguments()))
 
 
 # ── Filters that compute fields ─────────────────────────────────────
@@ -2489,6 +2585,162 @@ class Subdivide(TackAlgorithm):
     FUNCTION = "subdivide"
 
 
+# ── Higher-order data: vtkTackMeshData ────────────────────────────────
+
+class ToMeshData(TackAlgorithm):
+    """A VTK dataset as a ``vtkTackMeshData``, the Tack dataset Tack's filters pass
+    between them whole, higher orders and all: VTK's Lagrange, Bezier and quadratic
+    cells read into the spaces of their order, polyhedra beside shaped cells, a
+    ``vtkCellGrid`` (VTK's discontinuous-Galerkin cells) as ``vtk_to_dataset`` reads
+    one. Needs a VTK with ``vtkPythonDataObject``."""
+
+    INPUT_TYPES = (*_INPUT_TYPES, "vtkCellGrid")
+
+    def FillInputPortInformation(self, port, info):
+        info.Set(vtkAlgorithm.INPUT_REQUIRED_DATA_TYPE(), self.INPUT_TYPES[0])
+        for kind in self.INPUT_TYPES[1:]:
+            info.Append(vtkAlgorithm.INPUT_REQUIRED_DATA_TYPE(), kind)
+        return 1
+
+    def _output_type(self, input):
+        kind = _mesh_class()
+        if kind is None:
+            raise RuntimeError("ToMeshData needs a VTK with vtkPythonDataObject "
+                               "(vtkmodules.vtkFiltersPython), newer than VTK 9.7.1")
+        return kind
+
+    def RequestDataObject(self, request, inInfo, outInfo):
+        # A tree or a partitioned dataset too becomes one object, whose dataset is a
+        # PartitionedDataSet: the base would keep a tree's type.
+        output = outInfo.GetInformationObject(0)
+        kind = self._output_type(None)
+        if not isinstance(output.Get(vtkDataObject.DATA_OBJECT()), kind):
+            output.Set(vtkDataObject.DATA_OBJECT(), kind())
+        return 1
+
+    def RequestData(self, request, inInfo, outInfo):
+        from vtkmodules.vtkCommonDataModel import vtkCellGrid
+
+        from tack.dataset import PartitionedDataSet
+        from tack.interop.vtk import vtk_to_dataset
+
+        self._run_world = self._world()
+        input = self.GetInputData(inInfo, 0, 0)
+        if isinstance(input, vtkCellGrid):
+            data = vtk_to_dataset(input, dtype=None)
+            if self.device is not None:
+                data = data.to_device(tack.device(self.device) if isinstance(self.device, str)
+                                      else self.device)
+        elif isinstance(input, _TREES):
+            pieces = [piece for leaf in _datasets_in(input)
+                      for piece in _pieces_of(self._dataset(leaf, self.device))]
+            data = PartitionedDataSet(pieces, world=self._run_world)
+        else:
+            data = self._dataset(input, self.device)
+        self.GetOutputData(outInfo, 0).ShallowCopy(_mesh_class()(data))
+        return 1
+
+
+def _pieces_of(data):
+    """A Tack dataset's pieces: a ``PartitionedDataSet``'s, or itself."""
+    from tack.dataset import PartitionedDataSet
+
+    return list(data) if isinstance(data, PartitionedDataSet) else [data]
+
+
+class FromMeshData(TackAlgorithm):
+    """A ``vtkTackMeshData`` as a VTK dataset, for VTK's filters, renderers and writers:
+    ``dataset_to_vtk(data, higher_order=)``, higher-order cells and ``H1`` fields as
+    VTK's Lagrange cells (``higher_order=True``, the default; ``"bezier"``,
+    ``"quadratic"``, or ``False`` for the corners only). The output is always one
+    ``vtkUnstructuredGrid``: pieces are joined (their points and cells one after
+    another, ghost marks kept), and grids become unstructured. Cells above order 1
+    that VTK has no higher-order cell for (pyramids, polygons, polylines,
+    polyhedra), or several families of them together, are an error rather than
+    written linear unasked: ``higher_order=False`` writes them so. Fields VTK has
+    no place for (``L2``, on faces or edges) are left out, with a warning naming
+    them."""
+
+    KEEPS_MESH_DATA = False
+
+    higher_order = Parameter(True, "VTK's cells for higher orders: True (Lagrange, or "
+                                   "Bezier for a Bernstein basis), 'lagrange', 'bezier', "
+                                   "'quadratic', or False for linear cells")
+
+    def FillInputPortInformation(self, port, info):
+        info.Set(vtkAlgorithm.INPUT_REQUIRED_DATA_TYPE(), "vtkTackMeshData")
+        return 1
+
+    def _output_type(self, input):
+        return vtkUnstructuredGrid
+
+    def _unit(self, vtk_data):
+        import warnings
+
+        from tack.interop.vtk import _lagrange, dataset_to_vtk
+
+        data = self._dataset(vtk_data, self.device)
+        pieces = _pieces_of(data)
+        if self.higher_order:
+            for piece in pieces:
+                problem = _lagrange.unwritable(piece)
+                if problem is not None:
+                    raise ValueError(f"FromMeshData: {problem}; higher_order=False writes "
+                                     f"them as linear cells")
+        out = _joined([dataset_to_vtk(piece, copy=False, higher_order=self.higher_order)
+                       for piece in pieces])
+        written = set()
+        for leaf in _datasets_in(out):
+            for attributes in (leaf.GetPointData(), leaf.GetCellData()):
+                written |= {attributes.GetArrayName(i)
+                            for i in range(attributes.GetNumberOfArrays())}
+        spaces = {}
+        for piece in _pieces_of(data):
+            for name, field in piece.fields.entries():
+                if name not in written:
+                    spaces.setdefault(name, field.space)
+        for message in _left_out(spaces):
+            warnings.warn(f"FromMeshData: {message}", stacklevel=2)
+        return out
+
+
+def _left_out(spaces):
+    """What to say of the fields ``FromMeshData`` could not write (``{name: space}``):
+    a message for each reason, naming its fields, why VTK has no place for them, and
+    how to keep them where Tack can."""
+    from tack.dataset import L2
+
+    def names(group):
+        return ", ".join(map(repr, group))
+
+    discontinuous = sorted(n for n, s in spaces.items() if isinstance(s, L2))
+    others = {}
+    for name, space in sorted(spaces.items()):
+        if name not in discontinuous:
+            on = getattr(space, "on", None)
+            others.setdefault(on if on in ("faces", "edges") else repr(space), []).append(name)
+    messages = []
+    if discontinuous:
+        first = discontinuous[0]
+        space = spaces[first]
+        order = "<order>" if space.varies else max(space.order, 1)
+        it = "it is" if len(discontinuous) == 1 else "they are"
+        messages.append(
+            f"left out {names(discontinuous)}: {it} in L2, values per cell that differ "
+            "between neighbouring cells, and VTK's point data is shared by the cells "
+            "meeting at a point (its cell data is one value per cell). To keep a "
+            f"continuous approximation, project first: Project(field={first!r}, "
+            f"to='H1:{order}').")
+    for where, group in others.items():
+        it = "it is" if len(group) == 1 else "they are"
+        if where in ("faces", "edges"):
+            why = f"{it} on {where}, and VTK's datasets hold values on points and cells only"
+        else:
+            why = f"{it} in {where}, which VTK's datasets have no place for"
+        messages.append(f"left out {names(group)}: {why}.")
+    return messages
+
+
 # ── Moving the geometry ─────────────────────────────────────────────
 
 def _matrix(value):
@@ -2877,17 +3129,28 @@ class FlowQuantities(_FieldAlgorithm):
 
 _SPACES = {"points": "H1", "cells": "Constant"}
 
-
+#: The ``OUTPUT``s of filters that give a dataset of their input's kind, which for a
+#: ``vtkTackMeshData`` input is a ``vtkTackMeshData``.
 def _space(data, to):
     """The space ``to`` names on ``data``'s topology: ``"points"`` (``H1``) or ``"cells"``
-    (``Constant``); a Tack space as it is."""
+    (``Constant``); ``"H1:<order>"`` or ``"L2:<order>"``, with ``":<basis>"`` after it
+    for another basis (``"L2:2:gauss_legendre"``), for a ``vtkTackMeshData``'s
+    higher-order fields; a Tack space as it is."""
     import tack.dataset as td
 
-    if isinstance(to, str):
-        if to not in _SPACES:
-            raise ValueError(f"to is 'points' or 'cells', not {to!r}")
+    if not isinstance(to, str):
+        return to
+    if to in _SPACES:
         return getattr(td, _SPACES[to])(data.topology)
-    return to
+    kind, _, rest = to.partition(":")
+    order, _, basis = rest.partition(":")
+    if kind not in ("H1", "L2") or not order.isdigit():
+        raise ValueError(f"to is 'points', 'cells', 'H1:<order>' or 'L2:<order>' (with "
+                         f"':<basis>' after it for another basis), not {to!r}")
+    options = {"order": int(order)}
+    if basis:
+        options["basis"] = basis
+    return getattr(td, kind)(data.topology, **options)
 
 
 class Project(_FieldAlgorithm):
@@ -3754,8 +4017,11 @@ class MergePieces(_OverPieces):
 
         from tack.interop.vtk import dataset_to_vtk
 
-        kind = self._output_type(vtk_data)
         merged = self.execute(self._dataset(vtk_data, self.device))
+        if _is_mesh_data(vtk_data):
+            # Holding nothing on the ranks but the root.
+            return _mesh_class()(merged)
+        kind = self._output_type(vtk_data)
         if merged is None:
             # Not the root rank, which merge_pieces gives the whole.
             return kind()
@@ -3943,7 +4209,9 @@ class _Reduction(TackAlgorithm):
                 iterator.GoToNextItem()
         else:
             leaves = [input]
-        pieces = PartitionedDataSet([_as_dataset(leaf, self.device) for leaf in leaves],
+        # A vtkTackMeshData may hold pieces of its own.
+        pieces = PartitionedDataSet([piece for leaf in leaves
+                                     for piece in _pieces_of(_as_dataset(leaf, self.device))],
                                     world=self._run_world)
         self.GetOutputData(outInfo, 0).ShallowCopy(self.reduce(pieces))
         return 1
@@ -3970,7 +4238,10 @@ class _Reduction(TackAlgorithm):
             chosen = [a for a in map(self._input_array, range(self._arrays_set()))
                       if a is not None] or None
         if chosen is None:
-            chosen = [(name, "points" if _on_points(field.space) else "cells")
+            # A field VTK has no place for (a vtkTackMeshData's) by its own space.
+            chosen = [(name, "points" if _on_points(field.space) else
+                       "cells" if isinstance(field.space, (td.Constant, td.Values))
+                       else type(field.space))
                       for name, field in first.fields.entries()]
         elif isinstance(chosen, (str, tuple)):
             chosen = [chosen]
@@ -3982,8 +4253,10 @@ class _Reduction(TackAlgorithm):
             where = "points" if _on_points(field.space) else "cells"
             width = width_of(field.values)
             components = [None] if not width else list(range(width))
-            selected += [(name, where, (name, td.H1 if where == "points" else td.Constant), c)
-                         for c in components]
+            kind = (td.H1 if where == "points" else
+                     td.Constant if isinstance(field.space, (td.Constant, td.Values))
+                     else type(field.space))
+            selected += [(name, where, (name, kind), c) for c in components]
         return selected
 
     def _arrays_set(self):
@@ -4169,7 +4442,6 @@ class Integrate(_Reduction):
     def reduce(self, pieces):
         import numpy as np
         from vtkmodules.vtkCommonCore import vtkDoubleArray, vtkPoints
-        from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid
 
         import tack.dataset as td
         from tack.interop.vtk import _label
@@ -4574,12 +4846,35 @@ def _arrays_onto(vtk_data, pieces, names, keep):
             _label(attributes[name], field.unit)
         return out
 
+    if _is_mesh_data(vtk_data):
+        return _mesh_class()(_fields_onto(vtk_data, pieces, names, keep))
     if isinstance(vtk_data, vtkPartitionedDataSet):
         out = vtk_data.NewInstance()
         for block, piece in zip(vtk_data, pieces):
             out.append(onto(block, piece))
         return out
     return onto(vtk_data, pieces)
+
+
+def _fields_onto(fe, pieces, names, keep):
+    """``_arrays_onto`` for a ``vtkTackMeshData``: the Tack dataset (or pieces) of each
+    of ``pieces``' mesh with its fields ``names``, and the input's own fields if
+    ``keep``, in any space."""
+    from tack.dataset import DataSet, PartitionedDataSet
+
+    given = fe.dataset
+    inputs = list(given) if isinstance(given, PartitionedDataSet) else [given]
+    results = list(pieces) if isinstance(pieces, PartitionedDataSet) else [pieces]
+    made = []
+    for source, piece in zip(inputs, results):
+        fields = dict(source.to_device(piece.device).fields) if keep else {}
+        fields.update({name: piece.fields[name] for name in names})
+        made.append(DataSet(piece.topology, piece.geometry, fields=fields, sets=piece.sets,
+                            ghosts=piece.ghosts, global_ids=piece.global_ids,
+                            **piece._frame()))
+    if isinstance(given, PartitionedDataSet):
+        return PartitionedDataSet(made, world=given.world)
+    return made[0]
 
 
 def _count(vtk_data, name, value):
@@ -4752,6 +5047,8 @@ class _Particles(_Temporal):
     def _output(self, result, input, data, final):
         from tack.interop.vtk import dataset_to_vtk
 
+        if _is_mesh_data(input):
+            return _mesh_class()(result)
         out = _as_polydata(dataset_to_vtk(result, copy=False))
         # Of pieces, this rank's paths or lines are one dataset: its one partition.
         return _as_partitioned(out) if isinstance(input, vtkPartitionedDataSet) else out

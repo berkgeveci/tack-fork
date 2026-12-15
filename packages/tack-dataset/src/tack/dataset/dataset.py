@@ -1291,6 +1291,16 @@ class DataSet:
     def num_cells(self):
         return self.topology.num_cells
 
+    def __repr__(self):
+        names = ", ".join(self.fields.keys())
+        return (f"DataSet({self.num_cells} cells, {self.num_points} points, "
+                f"fields: {names or 'none'})")
+
+    def __str__(self):
+        from tack.dataset._describe import describe
+
+        return describe(self)
+
     def positions(self):
         """Copies every point's position to the host, relative to ``origin``.
 

@@ -21,6 +21,7 @@ and fields in ``H1(order=p, basis="equispaced")``.
 import numpy as np
 
 import tack
+from tack.runtime.dispatch import on_inputs_device
 
 #: VTK type: (Tack's linear shape, dimension).
 LAGRANGE = {68: ("Line", 1), 70: ("Quad", 2), 72: ("Hexahedron", 3),
@@ -383,22 +384,60 @@ def _vectors(values, dtype):
     return out
 
 
-def tensor_order(data):
-    """The order a Lagrange export of ``data`` takes: the largest of its geometry and
-    ``H1`` fields, on segments, quads and hexahedra alone; 1 when there is nothing
-    above order 1 or other cells."""
-    from tack.dataset import H1, shapes
+def _families():
+    """The kinds of cell ``to_vtk`` writes above order 1, a family at a time: tensor
+    products, simplices, wedges."""
+    from tack.dataset import shapes
 
-    tensor = {shapes.Line, shapes.Quad, shapes.Hexahedron, shapes.Pixel, shapes.Voxel}
-    simplex = {shapes.Triangle, shapes.Tetra}
-    groups = [g for g in data.topology.groups() if g.count]
-    kinds = {g.shape for g in groups}
-    if not groups or not (kinds <= tensor or kinds <= simplex or kinds == {shapes.Wedge}) or \
-            len({g.shape.DIMENSION for g in groups}) != 1:
-        return 1
+    return ({shapes.Line, shapes.Quad, shapes.Hexahedron, shapes.Pixel, shapes.Voxel},
+            {shapes.Triangle, shapes.Tetra}, {shapes.Wedge})
+
+
+def _highest_order(data):
+    """The largest order of ``data``'s geometry and ``H1`` fields (1 without any)."""
+    from tack.dataset import H1
+
     orders = [f.space.order for f in [data.geometry, *data.fields.values()]
               if isinstance(f.space, H1)]
     return max(orders, default=1)
+
+
+def _writable(groups):
+    """Whether ``to_vtk`` writes these cell groups above order 1: one family, one
+    dimension."""
+    kinds = {g.shape for g in groups}
+    return bool(groups) and any(kinds <= family for family in _families()) and \
+        len({g.shape.DIMENSION for g in groups}) == 1
+
+
+def tensor_order(data):
+    """The order a Lagrange export of ``data`` takes: the largest of its geometry and
+    ``H1`` fields, on cells of one family (segments, quads and hexahedra; triangles
+    and tetrahedra; wedges) and one dimension; 1 when there is nothing above order 1
+    or other cells (``unwritable`` says why)."""
+    if not _writable([g for g in data.topology.groups() if g.count]):
+        return 1
+    return _highest_order(data)
+
+
+def unwritable(data):
+    """Why ``data``'s cells cannot be VTK higher-order cells at their order, or
+    ``None`` when they can or nothing is above order 1: VTK has no higher-order
+    pyramid, polygon, polyline or polyhedron, and ``to_vtk`` writes cells of one
+    family and dimension at a time."""
+    order = _highest_order(data)
+    groups = [g for g in data.topology.groups() if g.count]
+    if order <= 1 or _writable(groups):
+        return None
+    known = set().union(*_families())
+    lacking = sorted({g.shape.__name__ for g in groups if g.shape not in known})
+    if lacking:
+        return (f"order {order} on {', '.join(lacking)} cells: VTK has no higher-order "
+                f"{', '.join(lacking)} cell")
+    names = ", ".join(sorted({g.shape.__name__ for g in groups}))
+    return (f"order {order} on {names} cells together: VTK higher-order cells are "
+            f"written for one family of cells at a time (segments, quads and "
+            f"hexahedra; triangles and tetrahedra; wedges), of one dimension")
 
 
 def bernstein(data):
@@ -417,6 +456,7 @@ def serendipity(data):
                for f in [data.geometry, *data.fields.values()])
 
 
+@on_inputs_device
 def to_vtk(data, order, bezier=False, quadratic=False):
     """``data``'s cells as VTK Lagrange cells of ``order``: points at the equispaced
     nodes of ``H1(order)`` (each shared node once), the geometry and ``H1``

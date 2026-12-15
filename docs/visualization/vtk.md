@@ -657,6 +657,40 @@ would be VTK's modal `G`, is left out with a warning. VTK's own `C2` pyramid bas
 triangle faces' nodes rather than 1 (a VTK bug), so VTK draws a pyramid's
 order-2 field a little differently inside the cell than Tack evaluates it.
 
+## Pass higher-order data between Tack's filters
+
+VTK's datasets cannot hold everything a Tack dataset can: `L2` fields, spaces
+of any order and basis, fields on faces and edges. Between Tack's VTK
+algorithms such data goes as a `vtkTackMeshData`
+(`tack.interop.vtk.mesh_data`), a data object that holds the Tack dataset
+itself, so nothing is converted between filters and nothing is lost. It
+needs a VTK newer than 9.7.1, with `vtkPythonDataObject`.
+
+A Tack filter given a `vtkTackMeshData` gives one, whatever the orders of its
+output: a contour of higher-order data is Tack's too. Given a VTK dataset it
+gives a VTK dataset, as before; a clip of VTK's higher-order cells keeps the
+cells it does not cut as they are, beside the linear pieces of the cut ones,
+in one unstructured grid. The reductions (`Integrate`, `Statistics`, ...) give
+their tables and grids either way. `ToMeshData` makes one from a VTK dataset
+(Lagrange, Bezier and quadratic cells read into the spaces of their order),
+a tree of them or a cell grid. VTK's own filters refuse it, and `FromMeshData`
+turns it into VTK cells for them, always as one `vtkUnstructuredGrid` (pieces
+joined, grids made unstructured), warning about the fields VTK has no place for.
+Higher-order cells it cannot write as VTK's (hexahedra beside tetrahedra, say)
+are an error rather than linear cells; `FromMeshData(higher_order=False)` writes
+them linear. `Project`'s `to` names
+higher-order spaces as `"H1:<order>"` or `"L2:<order>"`:
+
+```python
+from vtkmodules.vtkIOXML import vtkXMLUnstructuredGridReader
+from tack.interop.vtk.algorithms import FromMeshData, Integrate, Project, ToMeshData
+
+reader = vtkXMLUnstructuredGridReader(file_name="lagrange.vtu")
+dg = reader >> ToMeshData() >> Project(field="u", to="L2:2", name="u_dg")
+total = (dg >> Integrate(fields=["u_dg"]))()       # the L2 field, exactly
+grid = (dg >> FromMeshData())()      # an unstructured grid of Lagrange cells, with "u"
+```
+
 ## Details
 
 - **`L2` geometry.** A dataset whose geometry is an `L2` field, with

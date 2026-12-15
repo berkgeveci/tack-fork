@@ -117,6 +117,11 @@ class PartitionedDataSet:
         return (f"PartitionedDataSet({len(self._partitions)} partitions, "
                 f"{cells} cells)")
 
+    def __str__(self):
+        from tack.dataset._describe import describe
+
+        return describe(self)
+
 
 def _in_one_allocation(pieces, device):
     """Put ``pieces``' positions, and each field they all hold alike (the same name at

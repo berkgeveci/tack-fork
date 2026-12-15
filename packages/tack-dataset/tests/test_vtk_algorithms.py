@@ -1247,6 +1247,21 @@ def test_an_image_runs_on_a_device_without_f64(origin):
     assert kept.spacing == image.spacing
 
 
+def test_clip_of_higher_order_cells_gives_one_grid():
+    """Clip of a higher-order field keeps the cells it does not cut whole, at their
+    order, beside the linear pieces of the cut ones: one unstructured grid of both,
+    as its output's type says before it runs. At 0.4 the second cell (0.5 to 1) is
+    kept whole and the first cut."""
+    grid = _quadratic_quads()
+    clip = ta.Clip(by="x", value=0.4)
+    elevation = ta.Elevation(low_point=(0, 0, 0), high_point=(2, 0, 0), name="x")
+    out = (grid >> elevation >> clip)()
+    assert clip.error is None, clip.error
+    assert isinstance(out, vtk.vtkUnstructuredGrid)
+    types = {out.GetCellType(i) for i in range(out.GetNumberOfCells())}
+    assert grid.GetCellType(0) in types and len(types) > 1
+
+
 def test_temporal_statistics_on_higher_order_cells():
     statistics = ta.RunningStatistics(fields=["e"])
     for t in (0.0, 1.0):
