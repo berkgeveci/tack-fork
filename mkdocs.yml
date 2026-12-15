@@ -276,6 +276,7 @@ nav:
           - Mixed cells: design/plans/mixed-cells.md
           - Crack-free AMR isosurfaces: design/plans/amr-crack-free-isosurfaces.md
           - AMR box sets over per-box arrays: design/plans/box-set-tables.md
+          - Reading Fides data: design/plans/fides-reader.md
       - Contracts: contracts/index.md
       - Dataset API design: vis-guide/design/dataset-api.md
       - Polyhedra: vis-guide/design/polyhedra.md
