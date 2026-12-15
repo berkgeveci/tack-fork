@@ -256,4 +256,6 @@ each will do is `docs/design/plans/field-quantities.md`.
 
 ::: tack.interop.mfem
 
+::: tack.interop.fides
+
 ::: tack.interop.warp

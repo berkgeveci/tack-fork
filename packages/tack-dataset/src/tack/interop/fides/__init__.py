@@ -1,0 +1,392 @@
+# SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Fides data as Tack datasets, through Fides' Python bindings: no VTK.
+
+Fides reads simulation data (ADIOS2 files and streams, in-memory Conduit nodes)
+through a JSON data model, into an intermediate representation (the IR): a
+Conduit tree of items, partitions, coordinates, cells and fields whose arrays
+are the data's own buffers (Fides' ``docs/dev/ir.md``). ``Reader`` reads a data
+model step by step, and ``to_dataset`` converts an IR read otherwise; both give
+what ``tack.interop.vtk.vtk_to_dataset`` gives for the same data in VTK.
+
+Every array is the IR's own memory, read-only, kept alive by the Tack array that
+holds it, on the CPU. Fides' implicit forms stay implicit: uniform points are
+``UniformCoordinates``, rectilinear ones a ``CartesianProduct``, points kept as
+three arrays ``Components`` of them, cells of one shape implicit types and
+offsets, and constant cell types a ``ConstantArray``. What is copied: explicit
+cells' offsets (Fides keeps a count per cell), the cells of polydata with
+several kinds of cells (gathered in VTK's order), and floating-point values
+converted to another ``dtype``.
+
+The design is ``docs/design/plans/fides-reader.md``."""
+
+import os
+
+import tack
+
+__all__ = ["Reader", "read", "to_dataset"]
+
+
+def _fides():
+    try:
+        import fides
+    except ImportError as error:
+        raise ImportError("tack.interop.fides needs Fides' Python bindings (the 'fides' "
+                          "module, built from Fides' python/ directory)") from error
+    return fides
+
+
+def to_dataset(ir, dtype=None):
+    """Converts Fides' IR into Tack datasets, sharing its memory.
+
+    Parameters
+    ----------
+    ir : fides.Data or fides.IR or conduit.Node
+        The IR: what ``fides.Reader.read`` gives, one built with ``fides.IR``,
+        or a ``conduit.Node`` in its layout (which the result then keeps alive).
+    dtype : tack.ScalarType, optional
+        Type of the points and floating-point fields, converted (copied) where
+        it differs; by default each array keeps its own type.
+
+    Returns
+    -------
+    PartitionedDataSet or dict
+        A ``PartitionedDataSet`` of the partitions of an IR of one unnamed item;
+        otherwise a ``dict`` of them by item name (``"item<i>"`` for an item
+        without one).
+
+    Raises
+    ------
+    NotImplementedError
+        For data this module does not read: Fides' custom types (``fides/xgc``
+        and the other fusion types), cell grids, finite-element partitions (not
+        yet), fields that keep their components apart, cell types Tack does not
+        have.
+    ValueError
+        For an IR that is not consistent (cells past their connectivity, grid
+        dimensions that differ between points and cells).
+
+    Notes
+    -----
+    Whole-dataset fields (VTK's field data) are left out with a warning naming
+    them, until Tack's datasets have a place for them (issue #677).
+    """
+    converted, left_out = _convert(ir, dtype)
+    from ._regular import warn_left_out
+
+    warn_left_out(left_out)
+    return converted
+
+
+def _convert(ir, dtype):
+    from tack.dataset import PartitionedDataSet
+
+    from ._tree import Tree
+
+    node = getattr(ir, "node", ir)
+    root = Tree(node, ir)
+    left_out, out, named = [], {}, False
+    with tack.device("cpu"):
+        for i, item in enumerate(root.children("items")):
+            name = item.string("name")
+            named = named or name is not None
+            pieces = []
+            for partition in item.children("partitions"):
+                piece, dropped = _partition(partition, dtype)
+                pieces.append(piece)
+                left_out += dropped
+            key = name if name is not None else f"item{i}"
+            if key in out:
+                key = f"{key}#{i}"
+            out[key] = PartitionedDataSet(pieces)
+    if len(out) == 1 and not named:
+        return next(iter(out.values())), left_out
+    return out, left_out
+
+
+def _partition(tree, dtype):
+    from . import _regular
+
+    if tree.has("cell_grid"):
+        raise NotImplementedError(
+            "cell-grid partitions (vtkCellGrid's) are not read: read them with VTK's "
+            "vtkFidesReader and tack.interop.vtk.vtk_to_dataset")
+    return _regular.to_dataset(tree, dtype)
+
+
+def _input_type(fides, data_model):
+    """Fides' input type of a data model: a BP file's own attributes, a JSON file, or a
+    JSON string."""
+    text = os.fspath(data_model)
+    if text.lstrip().startswith("{"):
+        return fides.InputType.JSONString
+    if text.rstrip("/").endswith(".bp") or os.path.isdir(text):
+        return fides.InputType.BPFile
+    return fides.InputType.JSONFile
+
+
+def _assembly(node):
+    """A ``conduit.Node`` assembly tree as nested ``dict``s: ``name``, ``children``,
+    ``datasets``."""
+    if node is None or node.number_of_children() == 0:
+        return None
+
+    def walk(n):
+        out = {"name": n["name"] if n.has_path("name") else None, "children": [],
+               "datasets": []}
+        if n.has_path("children"):
+            c = n.fetch_existing("children")
+            out["children"] = [walk(c.child(i)) for i in range(c.number_of_children())]
+        if n.has_path("datasets"):
+            d = n.fetch_existing("datasets")
+            out["datasets"] = [d.child(i).value() for i in range(d.number_of_children())]
+        return out
+
+    return walk(node)
+
+
+class Reader:
+    """Reads a Fides data model into Tack datasets, step by step.
+
+    Parameters
+    ----------
+    data_model : str or os.PathLike
+        The data model: a JSON file, a JSON string, or a BP file that keeps its
+        own data model in its attributes (as Fides' writer makes them).
+    sources : mapping, optional
+        The data model's data sources by name: a path (file or stream) or a
+        ``conduit.Node`` to read from. A BP file given as ``data_model`` is its
+        own source, ``"source"``, unless this says otherwise.
+    params : mapping, optional
+        ADIOS2 engine parameters by data source: ``{source: {name: value}}``.
+    world : tack.communication.World or mpi4py communicator, optional
+        The ranks reading together: Fides reads collectively over its
+        communicator, and by default each rank reads its share of the blocks.
+    streaming : bool, optional
+        Whether to read the sources as streams, a step at a time in order
+        (default false: any step, in any order).
+
+    Raises
+    ------
+    ImportError
+        If Fides' Python bindings are not installed.
+    NotImplementedError
+        If the data model has custom types (``fides/xgc`` and the other fusion
+        types), which this module does not read.
+    """
+
+    def __init__(self, data_model, sources=None, params=None, world=None, streaming=False):
+        fides = _fides()
+        input_type = _input_type(fides, data_model)
+        self._world = world
+        comm = None if world is None else getattr(world, "_comm", world)
+        self._reader = fides.Reader(os.fspath(data_model), input_type, bool(streaming), params,
+                                    False, comm)
+        self._streaming = bool(streaming)
+        self._metadata = None
+        sources = dict(sources or {})
+        if input_type == fides.InputType.BPFile and not sources:
+            sources["source"] = os.fspath(data_model)
+        for name, source in sources.items():
+            if hasattr(source, "number_of_children"):
+                self._reader.set_data_source_node(name, source)
+            else:
+                self._reader.set_data_source_path(name, os.fspath(source))
+        custom = list(self._reader.custom_types)
+        if custom:
+            raise NotImplementedError(
+                f"the data model has Fides' custom types {custom}, which tack.interop.fides "
+                "does not read (the fusion types are read by Viskores' importer alone)")
+
+    @property
+    def metadata(self):
+        """Gives Fides' metadata of the data: ``number_of_blocks``, ``number_of_steps``,
+        ``fields``, ``time_array``, ... (a ``dict``)."""
+        if self._metadata is None:
+            self._metadata = dict(self._reader.read_metadata())
+        return self._metadata
+
+    @property
+    def number_of_steps(self):
+        """Gives the number of steps (1 where the data has no steps)."""
+        return int(self.metadata.get("number_of_steps", 1))
+
+    @property
+    def number_of_blocks(self):
+        """Gives the number of blocks (Fides' partitions) of a step."""
+        return int(self.metadata.get("number_of_blocks", 0))
+
+    @property
+    def times(self):
+        """Gives the time of each step, or ``None`` where the data has none."""
+        times = self.metadata.get("time_array")
+        return None if times is None else [float(t) for t in times]
+
+    @property
+    def fields(self):
+        """Gives the fields as ``(name, association)`` pairs."""
+        return [(f["name"], f["association"]) for f in self.metadata.get("fields", [])]
+
+    @property
+    def dataset_names(self):
+        """Gives the names of the data model's datasets (``datasets[]``), or none."""
+        return list(self._reader.dataset_names())
+
+    @property
+    def assembly(self):
+        """Gives the data model's assembly over its datasets as nested ``dict``s
+        (``name``, ``children``, ``datasets``), or ``None``."""
+        return _assembly(self._reader.schema_assembly)
+
+    def _blocks(self):
+        """This rank's share of the blocks: contiguous, the first ranks one more."""
+        world = self._world
+        size = getattr(world, "size", None)
+        if size is None and world is not None:
+            size, rank = world.Get_size(), world.Get_rank()
+        else:
+            rank = getattr(world, "rank", 0)
+        if not size or size == 1:
+            return None
+        n = self.number_of_blocks
+        share, extra = divmod(n, size)
+        first = rank * share + min(rank, extra)
+        return list(range(first, first + share + (rank < extra)))
+
+    def read(self, step=None, fields=None, blocks=None, datasets=None, dtype=None):
+        """Reads a step.
+
+        Parameters
+        ----------
+        step : int, optional
+            The step; by default the first, or with ``streaming`` the step
+            ``advance`` reached (a step may not be named then).
+        fields : list, optional
+            The fields to read: names, or ``(name, association)`` pairs; by
+            default all of them.
+        blocks : list of int, optional
+            The blocks to read; by default all of them, or with a ``world`` of
+            several ranks this rank's share.
+        datasets : list of str, optional
+            The datasets of a ``datasets[]`` data model to read; by default all.
+        dtype : tack.ScalarType, optional
+            Type of the points and floating-point fields, converted where it
+            differs; by default each keeps its own.
+
+        Returns
+        -------
+        PartitionedDataSet or dict
+            As ``to_dataset`` gives it, each dataset's ``time`` the step's.
+
+        Raises
+        ------
+        ValueError
+            If a step is named when streaming.
+        NotImplementedError
+            For data this module does not read (see ``to_dataset``).
+        """
+        selections = {}
+        if step is not None:
+            if self._streaming:
+                raise ValueError("a stream is read a step at a time: advance() to the next")
+            selections["step_selection"] = int(step)
+        if fields is not None:
+            selections["fields"] = list(fields)
+        blocks = self._blocks() if blocks is None else list(blocks)
+        if blocks is not None:
+            selections["block_selection"] = blocks
+        if datasets is not None:
+            selections["dataset_selection"] = list(datasets)
+        data = self._reader.read(selections)
+        out = to_dataset(data, dtype)
+        time = self._time(step)
+        if time is not None:
+            for pieces in (out.values() if isinstance(out, dict) else [out]):
+                for piece in pieces:
+                    piece.time = time
+        return out
+
+    def _time(self, step):
+        if self._streaming:
+            value = dict(self._reader.read_metadata()).get("time_value")
+            return None if value is None else float(value)
+        times = self.times
+        return None if not times else times[0 if step is None else int(step)]
+
+    def advance(self):
+        """Moves a stream to its next step.
+
+        Returns
+        -------
+        bool
+            Whether there is a next step (false at the end of the stream).
+
+        Raises
+        ------
+        ValueError
+            If the reader does not stream.
+        """
+        import time
+
+        if not self._streaming:
+            raise ValueError("advance() moves a stream: read(step) reads any step of a file")
+        fides = _fides()
+        while True:
+            status = self._reader.prepare_next_step()
+            if status == fides.StepStatus.OK:
+                return True
+            if status == fides.StepStatus.EndOfStream:
+                return False
+            time.sleep(0.01)                            # NotReady: the writer is behind
+
+    def __iter__(self):
+        """Gives each step in turn: every step of a file, or a stream's until it ends."""
+        if self._streaming:
+            while self.advance():
+                yield self.read()
+        else:
+            for step in range(self.number_of_steps):
+                yield self.read(step)
+
+    def close(self):
+        """Closes the data sources."""
+        self._reader.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def read(data_model, sources=None, step=None, **options):
+    """Reads one step of a Fides data model into Tack datasets.
+
+    Parameters
+    ----------
+    data_model : str or os.PathLike
+        The data model, as ``Reader`` takes it.
+    sources : mapping, optional
+        The data sources by name, as ``Reader`` takes them.
+    step : int, optional
+        The step (by default the first).
+    **options : object
+        ``params`` and ``world`` for ``Reader``; ``fields``, ``blocks``,
+        ``datasets`` and ``dtype`` for ``Reader.read``.
+
+    Returns
+    -------
+    PartitionedDataSet or dict
+        As ``Reader.read`` gives it.
+
+    Raises
+    ------
+    ImportError
+        If Fides' Python bindings are not installed.
+    NotImplementedError
+        For data this module does not read (see ``to_dataset``).
+    """
+    opening = {k: options.pop(k) for k in ("params", "world") if k in options}
+    with Reader(data_model, sources, **opening) as reader:
+        return reader.read(step, **options)
