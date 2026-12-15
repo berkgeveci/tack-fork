@@ -161,9 +161,12 @@ as `vtk_to_dataset`'s does.
   for them (reserved). A point or cell field named `vtkGhostType` becomes the
   ghost marks, as `vtk_to_dataset` reads them; global ids stay a field, since
   their name is not fixed. *Recommended*, until the IR has the slots.
-- **D7. Whole-dataset fields** (`association: whole_dataset`). Tack's datasets
-  have no place for them. *Recommended:* left out, with a warning naming them;
-  `fields=` that names one is an error.
+- **D7. Whole-dataset fields** (`association: whole_dataset`, VTK's field
+  data). Tack's datasets have no place for them yet:
+  [#677](https://github.com/Kitware/tack/issues/677) adds one, for 1.1.
+  *Decided (2026-12-15):* until then they are left out, with a warning naming
+  them; `fields=` that names one is an error. Once #677 lands the reader fills
+  the new place, and stage 2's native outputs carry them as field data.
 
 ## Stage 2: the VTK reader
 
