@@ -19,6 +19,16 @@ cells' offsets (Fides keeps a count per cell), the cells of polydata with
 several kinds of cells (gathered in VTK's order), and floating-point values
 converted to another ``dtype``.
 
+Fides' finite-element data model gives partitions in Tack's own terms: cells in
+blocks of one shape (an ``UnstructuredTopology`` whose shape groups are the
+blocks, each block's rows the IR's), fields in spaces (``H1``, ``L2`` of one
+order or an order per cell, ``Constant``, values on points or cells) with their
+units, a curved geometry, ghost marks, global ids and sets. A field's per-block
+values are one array without a copy. Its array descriptors become Tack's
+implicit arrays (``ConstantArray``, ``CountingArray``, ``View``,
+``Permutation``, ``Concatenate``, ...); a view of a stored array is a slice of
+its memory, and what Tack has no implicit array for is computed by Fides.
+
 The design is ``docs/design/plans/fides-reader.md``."""
 
 import os
@@ -60,9 +70,10 @@ def to_dataset(ir, dtype=None):
     ------
     NotImplementedError
         For data this module does not read: Fides' custom types (``fides/xgc``
-        and the other fusion types), cell grids, finite-element partitions (not
-        yet), fields that keep their components apart, cell types Tack does not
-        have.
+        and the other fusion types), cell grids, fields that keep their
+        components apart, cell types Tack does not have; in finite-element
+        partitions, a nodal basis given by its nodes, CGNS node or side order,
+        and ``H1`` dof tables of different node counts.
     ValueError
         For an IR that is not consistent (cells past their connectivity, grid
         dimensions that differ between points and cells).
@@ -106,12 +117,14 @@ def _convert(ir, dtype):
 
 
 def _partition(tree, dtype):
-    from . import _regular
+    from . import _finite_element, _regular
 
     if tree.has("cell_grid"):
         raise NotImplementedError(
             "cell-grid partitions (vtkCellGrid's) are not read: read them with VTK's "
             "vtkFidesReader and tack.interop.vtk.vtk_to_dataset")
+    if tree.string("cell_set/type") == "cell_blocks":
+        return _finite_element.to_dataset(tree, dtype), []
     return _regular.to_dataset(tree, dtype)
 
 

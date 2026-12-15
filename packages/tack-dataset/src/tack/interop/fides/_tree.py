@@ -22,14 +22,15 @@ class Tree:
     def __init__(self, node, owner, path=""):
         self.node, self.owner, self.path = node, owner, path
 
-    def _full(self, key):
+    def full(self, key):
+        """The path of ``key`` from the IR's root."""
         return f"{self.path}/{key}" if self.path else key
 
     def has(self, key):
         return self.node.has_path(key)
 
     def __getitem__(self, key):
-        return Tree(self.node.fetch_existing(key), self.owner, self._full(key))
+        return Tree(self.node.fetch_existing(key), self.owner, self.full(key))
 
     def value(self, key, default=None):
         """The leaf at ``key`` as a Python value: a string, a number (a leaf of one
@@ -53,7 +54,7 @@ class Tree:
         if not self.has(key):
             return []
         node = self.node.fetch_existing(key)
-        full = self._full(key)
+        full = self.full(key)
         return [Tree(node.child(i), self.owner, f"{full}/{i}")
                 for i in range(node.number_of_children())]
 
@@ -72,7 +73,7 @@ class Tree:
         """The leaf at ``key`` as a contiguous NumPy array over the IR's memory, of
         shape ``(n,)`` or ``(n, components)``."""
         if hasattr(self.owner, "array"):
-            values = np.asarray(self.owner.array(self._full(key)))
+            values = np.asarray(self.owner.array(self.full(key)))
         else:
             values = np.atleast_1d(np.asarray(self.node.fetch_existing(key).value()))
         width = self.width(key)

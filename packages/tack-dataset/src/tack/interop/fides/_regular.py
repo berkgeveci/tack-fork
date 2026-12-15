@@ -98,8 +98,6 @@ def topology(tree, num_points, grid_dims):
         return _explicit(tree, num_points, PolylineTopology, UnstructuredTopology)
     if kind == "polydata":
         return _polydata(tree, num_points)
-    if kind == "cell_blocks":
-        raise NotImplementedError("finite-element partitions (cell blocks) are not read yet")
     raise ValueError(f"a cell set of type {kind!r}")
 
 

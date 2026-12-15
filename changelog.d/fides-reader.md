@@ -11,3 +11,9 @@
   datasets as a `dict`. The IR's arrays are shared, not copied, and its implicit
   forms stay implicit. Whole-dataset fields (VTK's field data) are left out with a
   warning until #677. Plan: `docs/design/plans/fides-reader.md`.
+- `tack.interop.fides` reads Fides' finite-element data model: cells in blocks
+  of one shape, held as they are (`UnstructuredTopology.from_cell_blocks`, each
+  block a shape group over its own rows); fields in `H1` (with dof tables),
+  `L2` (one order or an order per cell), `Constant` and point or cell values,
+  with units; a curved geometry; ghost marks, global ids and point, cell and
+  face sets. Fides' array descriptors become Tack's implicit arrays.
