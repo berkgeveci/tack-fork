@@ -372,3 +372,80 @@ def test_l2_at_the_producers_nodes():
     back = to_nodal(field, {s: {order: at} for s, at in nodes.items()})
     np.testing.assert_allclose(back, np.concatenate([values[n] for n, *_ in blocks]),
                                rtol=0, atol=1e-10)
+
+
+#: CGNS's faces of each shape by their corners, F1 first, 0-based (CGNS's SIDS,
+#: "Unstructured Grid Element Numbering Conventions"); a 2D cell's faces are its edges.
+_CGNS_FACES = {
+    "tetrahedron": [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)],
+    "pyramid": [(0, 3, 2, 1), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)],
+    "wedge": [(0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5), (0, 2, 1), (3, 4, 5)],
+    "hexahedron": [(0, 3, 2, 1), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (0, 4, 7, 3),
+                   (4, 5, 6, 7)],
+    "triangle": [(0, 1), (1, 2), (2, 0)],
+    "quad": [(0, 1), (1, 2), (2, 3), (3, 0)],
+}
+
+_ONE_CELL = {  # VTK type, corners
+    "tetrahedron": (10, [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]),
+    "pyramid": (14, [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0.5, 0.5, 1]]),
+    "wedge": (13, [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1]]),
+    "hexahedron": (12, [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1],
+                        [1, 1, 1], [0, 1, 1]]),
+    "triangle": (5, [[0, 0, 0], [1, 0, 0], [0, 1, 0]]),
+    "quad": (9, [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]),
+}
+
+
+def _face_corners(data, face_set):
+    """Each face of a face set as the frozenset of its point ids."""
+    rows = data.topology.faces().rows.numpy().reshape(data.topology.faces().num_faces, -1)
+    return {frozenset(int(p) for p in rows[f] if p >= 0) for f in face_set.numpy()}
+
+
+@pytest.mark.parametrize("name", sorted(_CGNS_FACES))
+def test_cgns_sides_are_the_faces_of_the_same_corners(name):
+    from tack.interop.fides._tack_layout import _CGNS_SIDES, _SHAPES
+
+    vtk_type, corners = _ONE_CELL[name]
+    n = len(corners)
+    cell = td.DataSet(td.UnstructuredTopology(np.array([vtk_type], np.uint8), np.array([0, n]),
+                                              np.arange(n), num_points=n),
+                      np.array(corners, np.float64), dtype=tack.f64)
+    table = _CGNS_SIDES[_SHAPES[name]]
+    assert len(table) == len(_CGNS_FACES[name]) == cell.topology.faces().num_faces
+    for k, face in enumerate(_CGNS_FACES[name]):
+        tagged = td.Set.from_sides(cell, [0], [table[k]])
+        assert _face_corners(cell, tagged) == {frozenset(face)}, (name, k)
+
+
+def test_sets():
+    """A solver's boundary records -- a cell in its block and its CGNS face number --
+    as a face set by template (blocks without the variable have none), a cell set by
+    a list, and a point set: Tack's data.sets, the faces those of the same corners."""
+    d, blocks, twin, cells = _cube_data()
+    hexes = blocks[0][2]
+    d.variable("hexes/wall_cells", np.array([0, 3], np.int64))
+    d.variable("hexes/wall_sides", np.array([0, 5], np.uint8))        # CGNS F1 and F6
+    d.variable("tets/solid", np.arange(len(blocks[1][2]), dtype=np.int64))
+    d.variable("probe", np.array([0, 5], np.int64))
+    body = {
+        "geometry": {"space": H1, "values": "points"},
+        "cells": cells,
+        "fields": [],
+        "sets": [
+            {"name": "wall", "on": "faces", "side_order": "cgns",
+             "cells": "{block}/wall_cells", "sides": "{block}/wall_sides"},
+            {"name": "solid", "on": "cells", "cells": ["", "tets/solid", ""]},
+            {"name": "probe", "on": "points", "ids": "probe"},
+        ],
+    }
+    data = _read(body, d)[0]
+    assert sorted(data.sets) == ["probe", "solid", "wall"]
+    want = {frozenset(int(hexes[c][k]) for k in _CGNS_FACES["hexahedron"][f])
+            for c, f in ((0, 0), (3, 5))}
+    assert _face_corners(data, data.sets["wall"]) == want
+    first_tet = len(hexes)
+    np.testing.assert_array_equal(data.sets["solid"].numpy(),
+                                  first_tet + np.arange(len(blocks[1][2])))
+    np.testing.assert_array_equal(data.sets["probe"].numpy(), [0, 5])

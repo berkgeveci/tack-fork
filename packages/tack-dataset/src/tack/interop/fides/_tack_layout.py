@@ -24,6 +24,13 @@ import tack
 from . import _descriptors as arrays
 from ._tree import scalar_type, shared
 
+#: CGNS's face numbers (less one) of each shape mapped to Tack's local faces, which
+#: are VTK's: for each shape, the face with the same corners (CGNS's SIDS, "Unstructured
+#: Grid Element Numbering Conventions"; the tests check them against the shapes' face
+#: tables). A 2D cell's faces are its edges, which CGNS and VTK number alike.
+_CGNS_SIDES = {"Tetra": (3, 0, 1, 2), "Pyramid": (0, 1, 2, 3, 4), "Wedge": (2, 3, 4, 0, 1),
+               "Hexahedron": (4, 2, 1, 3, 0, 5), "Triangle": (0, 1, 2), "Quad": (0, 1, 2, 3)}
+
 #: Fides' cell shapes by the names of Tack's shape classes.
 _SHAPES = {"line": "Line", "triangle": "Triangle", "quad": "Quad", "tetrahedron": "Tetra",
            "hexahedron": "Hexahedron", "wedge": "Wedge", "pyramid": "Pyramid"}
@@ -179,7 +186,50 @@ def to_dataset(tree, dtype):
     for field in tree.children("fields"):
         name = field.string("name")
         data.fields[name] = _field(data, field, cells, dtype, repr(name))
+    shapes_ = [None if e.has("structured") or e.string("shape") == "mixed"
+               else _shape(e.string("shape"), f"cells/{i}") for i, e in enumerate(entries)]
+    for s in tree.children("sets"):
+        data.sets[s.string("name")] = _set(data, s, cells, shapes_)
     return data
+
+
+def _set(data, s, cells, shapes_):
+    """One IR set as a Tack ``Set`` of ``data``: a point set's ids; a cell or face set's
+    cells by index in their entry, made the topology's (copied), a face set's sides
+    mapped from CGNS's numbering where ``side_order`` is ``"cgns"``."""
+    from tack.dataset.sets import Set
+
+    name, on = s.string("name"), s.string("on")
+    if on == "points":
+        return Set(data, "points", np.asarray(arrays.host(s, "ids"), np.int64).reshape(-1))
+    if on not in ("cells", "faces"):
+        raise ValueError(f"set {name!r} is on {on!r}")
+    order = s.string("side_order", "vtk")
+    members, sides = [], []
+    for b, (first, count), shape in zip(s.children("cell_blocks"), cells, shapes_, strict=True):
+        if not b.has("cells"):
+            continue
+        local = np.asarray(arrays.host(b, "cells"), np.int64).reshape(-1)
+        if local.size and (local.min() < 0 or local.max() >= count):
+            raise ValueError(f"set {name!r} names cells outside its entry's {count}")
+        members.append(first + local)
+        if on == "faces":
+            side = np.asarray(arrays.host(b, "sides"), np.int64).reshape(-1)
+            if order == "cgns":
+                if shape is None or shape.__name__ not in _CGNS_SIDES:
+                    raise NotImplementedError(f"set {name!r}: CGNS's sides of these cells")
+                table = np.asarray(_CGNS_SIDES[shape.__name__], np.int64)
+                if side.size and (side.min() < 0 or side.max() >= table.size):
+                    raise ValueError(f"set {name!r} names a side a {shape.__name__} cell does "
+                                     f"not have (CGNS numbers {table.size} faces)")
+                side = table[side]
+            elif order != "vtk":
+                raise NotImplementedError(f"set {name!r}: sides in {order!r} order")
+            sides.append(side)
+    ids = np.concatenate(members) if members else np.zeros(0, np.int64)
+    if on == "cells":
+        return Set(data, "cells", ids)
+    return Set.from_sides(data, ids, np.concatenate(sides) if sides else np.zeros(0, np.int64))
 
 
 def _field(data, field, cells, dtype, what):
