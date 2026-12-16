@@ -198,6 +198,7 @@ class Reader:
                                     False, comm)
         self._streaming = bool(streaming)
         self._metadata = None
+        self._step_time = None
         sources = dict(sources or {})
         if input_type == fides.InputType.BPFile and not sources:
             sources["source"] = os.fspath(data_model)
@@ -232,9 +233,19 @@ class Reader:
 
     @property
     def times(self):
-        """Gives the time of each step, or ``None`` where the data has none."""
+        """Gives the time of each step, or ``None`` where the data has none or is a
+        stream (whose steps are known one at a time: ``time``)."""
+        if self._streaming:
+            return None
         times = self.metadata.get("time_array")
         return None if times is None else [float(t) for t in times]
+
+    @property
+    def time(self):
+        """Gives a stream's current step's time, or ``None`` where it has none."""
+        if not self._streaming:
+            raise ValueError("time is a stream's current step's: times gives a file's")
+        return self._step_time
 
     @property
     def fields(self):
@@ -322,18 +333,25 @@ class Reader:
 
     def _time(self, step):
         if self._streaming:
-            value = dict(self._reader.read_metadata()).get("time_value")
-            return None if value is None else float(value)
+            return self.time
         times = self.times
         return None if not times else times[0 if step is None else int(step)]
 
-    def advance(self):
+    def advance(self, wait=True):
         """Moves a stream to its next step.
+
+        Parameters
+        ----------
+        wait : bool, optional
+            Whether to wait for a step the writer has not finished (default
+            true); without, such a step gives ``None``, and ``advance`` may be
+            called again.
 
         Returns
         -------
-        bool
-            Whether there is a next step (false at the end of the stream).
+        bool or None
+            Whether there is a next step (false at the end of the stream);
+            ``None`` where it is not ready and ``wait`` is false.
 
         Raises
         ------
@@ -347,10 +365,16 @@ class Reader:
         fides = _fides()
         while True:
             status = self._reader.prepare_next_step()
+            self._metadata = None                       # the step's own
             if status == fides.StepStatus.OK:
+                # Read now: Fides ends the step when its data are read.
+                value = self.metadata.get("time_value")
+                self._step_time = None if value is None else float(value)
                 return True
             if status == fides.StepStatus.EndOfStream:
                 return False
+            if not wait:
+                return None
             time.sleep(0.01)                            # NotReady: the writer is behind
 
     def __iter__(self):

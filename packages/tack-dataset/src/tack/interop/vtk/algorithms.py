@@ -743,12 +743,34 @@ def _as_polydata(data):
 
 
 def _empty_everywhere(vtk_data, world):
-    """Whether a partitioned dataset has no partitions on any rank of ``world``."""
-    count = sum(vtk_data.GetPartition(i) is not None
+    """Whether a partitioned dataset has no partitions on any rank of ``world``: datasets
+    or other data objects (``vtkTackMeshData``), which ``GetPartition`` does not give."""
+    count = sum(vtk_data.GetPartitionAsDataObject(i) is not None
                 for i in range(vtk_data.GetNumberOfPartitions()))
     if world is not None and world.size > 1:
         return not any(world._allgather(count))
     return count == 0
+
+
+def _mesh_partition(vtk_data):
+    """The ``vtkTackMeshData`` a partitioned dataset holds, as a collection holds Tack's
+    data (one per partitioned dataset): it, or the pieces of several as one; ``None``
+    for a partitioned dataset of VTK's datasets."""
+    parts = [vtk_data.GetPartitionAsDataObject(i)
+             for i in range(vtk_data.GetNumberOfPartitions())]
+    parts = [p for p in parts if p is not None]
+    meshes = [p for p in parts if _is_mesh_data(p)]
+    if not meshes:
+        return None
+    if len(meshes) != len(parts):
+        raise TypeError("a partitioned dataset of vtkTackMeshData beside VTK datasets")
+    if len(meshes) == 1:
+        return meshes[0]
+    from tack.dataset import PartitionedDataSet
+
+    return _mesh_class()(PartitionedDataSet(
+        [piece for mesh in meshes if mesh.dataset is not None
+         for piece in _pieces_of(mesh.dataset)]))
 
 
 def _as_partitioned(result):
@@ -1203,6 +1225,11 @@ class TackAlgorithm(VTKPythonAlgorithmBase):
         if isinstance(vtk_data, vtkPartitionedDataSet) and _empty_everywhere(
                 vtk_data, self._run_world):
             return type(vtk_data)()
+        if isinstance(vtk_data, vtkPartitionedDataSet):
+            mesh = _mesh_partition(vtk_data)
+            if mesh is not None:
+                # Tack's data in a collection: the filter's result for it, Tack's too.
+                return _as_partitioned(self._unit(mesh))
         return self._unit(vtk_data)
 
     def _unit(self, vtk_data):

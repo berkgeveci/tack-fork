@@ -216,3 +216,75 @@ def test_vtk_output_shares_the_ir_memory():
     assert address(grid.GetCells().GetConnectivityArray()) == bound("cell_set/connectivity")
     assert address(grid.GetPointData().GetArray("temperature")) == bound("fields/0/values")
     assert grid.GetNumberOfCells() == 2
+
+
+def test_a_stream_through_prepare_next_step(tmp_path):
+    from test_fides_interop import _write
+
+    path = tmp_path / "grid.bp"
+    written = _write(path, steps=3)
+    reader = TackFidesReader()
+    reader.SetFileName(path)
+    reader.StreamStepsOn()
+    reader.UpdateInformation()
+    assert not reader.GetOutputInformation(0).Has(SDDP.TIME_STEPS())
+    seen = []
+    while True:
+        reader.PrepareNextStep()
+        if reader.GetNextStepStatus() != TackFidesReader.OK:
+            break
+        assert reader.GetTimeOfCurrentStep() == 0.25 * len(seen)
+        reader.Update()
+        out = reader.GetOutputDataObject(0)
+        seen.append(out.GetInformation().Get(out.DATA_TIME_STEP()))
+        pressure = out.GetPartition(1).GetCellData().GetArray("pressure")
+        np.testing.assert_array_equal(np.asarray(pressure), written[len(seen) - 1][1][1])
+    assert seen == [0.0, 0.25, 0.5]
+    assert reader.GetNextStepStatus() == TackFidesReader.EndOfStream
+
+
+def test_a_model_of_finite_element_and_regular_datasets():
+    """Each dataset a partitioned dataset of its own kind, named: Tack's data for the
+    finite-element ones, VTK's for the regular one; Tack's filters run on each."""
+    _mesh_data()
+    from test_fides_finite_element import _blocks, _Producer
+
+    from tack.interop.vtk.algorithms import Contour
+
+    points, blocks, mixed = _blocks()
+    producers = {}
+    for name, shift in (("a", 0.0), ("b", 5.0)):
+        producers[name] = _Producer(points + shift, blocks)
+        producers[name].meta("fields/t/space/family", "H1")
+        producers[name].meta("fields/t/space/order", 1)
+        producers[name].meta("fields/t/values",
+                             producers[name].variable("t", points[:, 0].copy()))
+    grid, keep = conduit.Node(), []
+    _variable(grid, keep, "t", np.arange(8, dtype=np.float64).reshape(2, 2, 2) / 7)
+    body = json.loads(json.dumps(_uniform_body("t")).replace('"data_source": "source"',
+                                                             '"data_source": "grid"'))
+    model = {"m": {"data_sources": [{"name": n, "type": "conduit"} for n in ("a", "b", "grid")],
+                   "datasets": [{"name": "solid", "finite_element": {"mesh": {"data_source": "a"}}},
+                                {"name": "fluid", "finite_element": {"mesh": {"data_source": "b"}}},
+                                {"name": "probe", "data_set": body}]}}
+    reader = TackFidesReader()
+    reader.SetDataModel(json.dumps(model))
+    for name, producer in producers.items():
+        reader.SetDataSourceNode(name, producer.node)
+    reader.SetDataSourceNode("grid", grid)
+    reader.Update()
+    out = reader.GetOutputDataObject(0)
+    assert out.GetClassName() == "vtkPartitionedDataSetCollection"
+    leaves = [out.GetPartitionedDataSet(i).GetPartitionAsDataObject(0) for i in range(3)]
+    assert [out.GetMetaData(i).Get(out.NAME()) for i in range(3)] == ["solid", "fluid", "probe"]
+    assert [type(leaf).__name__ for leaf in leaves[:2]] == ["vtkTackMeshData"] * 2
+    assert leaves[2].IsA("vtkImageData")
+    np.testing.assert_allclose(leaves[1].dataset[0].positions(), points + 5.0)
+    contour = Contour(field="t", value=[0.5])
+    contour.SetInputConnection(reader.GetOutputPort())
+    contour.Update()
+    result = contour.GetOutputDataObject(0)
+    for i in range(2):
+        leaf = result.GetPartitionedDataSet(i).GetPartitionAsDataObject(0)
+        assert type(leaf).__name__ == "vtkTackMeshData" and leaf.dataset[0].num_cells > 0
+    assert result.GetPartitionedDataSet(2).GetPartition(0).GetNumberOfCells() > 0

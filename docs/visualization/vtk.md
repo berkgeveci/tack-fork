@@ -697,11 +697,13 @@ grid = (dg >> FromMeshData())()      # an unstructured grid of Lagrange cells, w
 and streams, in-memory Conduit nodes) through a JSON data model.
 `TackFidesReader` (`tack.interop.vtk.fides_reader`) reads it into a pipeline
 through `tack.interop.fides` and Fides' Python bindings. A regular data model
-gives VTK's data, a `vtkPartitionedDataSet` (a `vtkPartitionedDataSetCollection`
-for one with `datasets[]`), sharing Fides' arrays; a finite-element one gives a
-`vtkTackMeshData`, which Tack's filters take whole and `FromMeshData` turns into
-VTK cells. Steps are time steps, a piece request reads that piece's share of the
-blocks, and the array selection picks the fields:
+gives VTK's data, a `vtkPartitionedDataSet` sharing Fides' arrays; a
+finite-element one gives a `vtkTackMeshData`, which Tack's filters take whole and
+`FromMeshData` turns into VTK cells. A data model of several datasets
+(`datasets[]`) gives a `vtkPartitionedDataSetCollection`, each dataset named and
+of its own kind: Tack's filters run on each, and their results for the
+finite-element ones stay Tack's. Steps are time steps, a piece request reads that
+piece's share of the blocks, and the array selection picks the fields:
 
 ```python
 from tack.interop.vtk.algorithms import Contour, FromMeshData
@@ -712,6 +714,12 @@ reader.SetFileName("model.json")
 reader.SetDataSourcePath("mesh", "run.bp")
 surface = (reader >> Contour(field="t", value=[0.5]) >> FromMeshData())()
 ```
+
+A stream (ADIOS2's SST engine, or a BP file still being written) is read a step
+at a time, in order, as with `vtkFidesReader`: `SetStreamSteps(True)`, then
+`PrepareNextStep()` and `Update()` for each step while `GetNextStepStatus()` is
+`TackFidesReader.OK` (`NotReady`: the writer is behind, try again;
+`EndOfStream`: done).
 
 VTK's own `vtkFidesReader` reads regular data models without Python or Tack.
 

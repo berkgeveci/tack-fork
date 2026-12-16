@@ -126,6 +126,37 @@ def test_mesh_data_in_gives_mesh_data_out():
     assert out.GetNumberOfCells() == td.subdivide(data, 2).num_cells
 
 
+def test_a_collection_of_mesh_data_goes_through_tack_filters():
+    # A collection holds Tack's data as a partitioned dataset of one vtkTackMeshData
+    # each (as TackFidesReader gives a data model's finite-element datasets): a
+    # filter runs on each, and its results stay Tack's, beside VTK's own datasets.
+    data = _data()
+    value = float(np.median(data.fields["u"].values.numpy()))
+    collection = vtk.vtkPartitionedDataSetCollection()
+    for i in range(2):
+        part = vtk.vtkPartitionedDataSet()
+        part.SetPartition(0, vtkTackMeshData(td.PartitionedDataSet([data])))
+        collection.SetPartitionedDataSet(i, part)
+    grid = vtk.vtkPartitionedDataSet()
+    grid.SetPartition(0, dataset_to_vtk(data))
+    collection.SetPartitionedDataSet(2, grid)
+    contour = ta.Contour(field="u", value=value)
+    contour.SetInputDataObject(collection)
+    contour.Update()
+    out = contour.GetOutputDataObject(0)
+    expected = td.contour(data, "u", value).num_cells
+    for i in range(2):
+        leaf = out.GetPartitionedDataSet(i).GetPartitionAsDataObject(0)
+        assert type(leaf) is vtkTackMeshData
+        assert leaf.dataset[0].num_cells == expected
+    assert isinstance(out.GetPartitionedDataSet(2).GetPartition(0), vtk.vtkDataSet)
+    gradients = ta.Gradients(field="u")
+    gradients.SetInputDataObject(collection)
+    gradients.Update()
+    leaf = gradients.GetOutputDataObject(0).GetPartitionedDataSet(0).GetPartitionAsDataObject(0)
+    assert "gradient" in leaf.dataset[0].fields
+
+
 def test_outputs_are_the_objects_request_data_object_made():
     """No output takes another's place when its filter runs: each type follows from
     the input's type and the parameters, so a consumer that copied an output in its

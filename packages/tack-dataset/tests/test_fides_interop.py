@@ -517,3 +517,26 @@ def test_reader_from_a_conduit_source():
     piece = data[0]
     np.testing.assert_array_equal(piece.fields["density"].values.numpy(), values)
     np.testing.assert_allclose(piece.positions()[-1], [0.3, 0.2, 0.1])
+
+
+def test_a_stream_is_read_step_by_step(tmp_path):
+    path = tmp_path / "grid.bp"
+    written = _write(path, steps=3)
+    with tf.Reader(path, streaming=True) as reader:
+        assert reader.times is None                  # a stream's steps come one at a time
+        with pytest.raises(ValueError, match="a step at a time"):
+            reader.read(1)
+        steps = []
+        for data in reader:
+            steps.append(data[0].time)
+            np.testing.assert_array_equal(data[1].fields["pressure"].values.numpy(),
+                                          written[len(steps) - 1][1][1])
+        assert steps == [0.0, 0.25, 0.5]
+        assert reader.advance(wait=False) is False   # the end, not "not ready"
+
+
+def test_a_file_is_not_advanced(tmp_path):
+    path = tmp_path / "grid.bp"
+    _write(path, steps=1)
+    with tf.Reader(path) as reader, pytest.raises(ValueError, match="moves a stream"):
+        reader.advance()

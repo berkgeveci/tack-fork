@@ -20,8 +20,15 @@
 - `tack.interop.vtk.fides_reader.TackFidesReader`: Fides data in a VTK pipeline,
   read through `tack.interop.fides`. A regular data model gives VTK's data (a
   `vtkPartitionedDataSet`, or a named `vtkPartitionedDataSetCollection`), sharing
-  Fides' arrays; a finite-element one gives a `vtkTackMeshData`. Time steps,
-  pieces and an array selection, as VTK's readers have them.
+  Fides' arrays; a finite-element one gives a `vtkTackMeshData`; one of several
+  datasets a named collection, each of its own kind. Time steps, pieces and an
+  array selection, as VTK's readers have them, and streams a step at a time
+  (`StreamSteps`, `PrepareNextStep`, `GetNextStepStatus`), as
+  `vtkFidesReader`'s. `tack.interop.fides.Reader.advance(wait=False)` and `time`
+  serve streams without waiting.
+- Tack's VTK algorithms run on a collection whose partitioned datasets hold
+  `vtkTackMeshData`, each result Tack's too; such a partitioned dataset was
+  taken for an empty one, and its result left out.
 
 ### Fixed
 

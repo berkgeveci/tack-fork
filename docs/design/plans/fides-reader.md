@@ -186,8 +186,9 @@ other wrappers, and so in the ParaView plugin.
   out": a filter's output is of its input's kind), so a reader's output is what a
   filter of it gives; `FromMeshData` makes VTK cells. The recommendation above it
   (VTK's data where nothing is above order 1) would have made the output's type
-  depend on the data, not known before reading it. Several finite-element
-  datasets are refused for now: a `vtkTackMeshData` holds one dataset.
+  depend on the data, not known before reading it. Several datasets give a
+  collection, each dataset of its own kind: a finite-element one a partitioned
+  dataset of one `vtkTackMeshData`, which the wrappers run on as on one alone.
 - **D9. Native output through Tack.** Native VTK datasets are made from Tack's
   by `dataset_to_vtk(copy=False)`. *Measured (2026-12-15):* points, fields and
   explicit cells' connectivity are Fides' memory in VTK's arrays, and uniform
@@ -199,6 +200,9 @@ other wrappers, and so in the ParaView plugin.
   reading any data (`is_finite_element`: a `finite_element` top-level key or
   `datasets[]` entry, as Fides reads it). A BP file's own data model is never a
   finite-element one: Fides' writer does not write cell blocks.
+- **Streams** are read as `vtkFidesReader` reads them: `StreamSteps`, then
+  `PrepareNextStep` and an update a step, `GetNextStepStatus` saying whether
+  there was one (`OK`, `NotReady`, `EndOfStream`); no time steps.
 - `vtkFidesReader` stays: VTK and ParaView without Python or without Tack, and
   C++ applications, still need it. Where both are present, ParaView asks which
   reader to use; the Tack reader's `CanReadFile` claims only what it reads.
