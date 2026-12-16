@@ -117,8 +117,10 @@ def _convert(ir, dtype):
 
 
 def _partition(tree, dtype):
-    from . import _finite_element, _regular
+    from . import _finite_element, _regular, _tack_layout
 
+    if _tack_layout.is_tack_layout(tree):
+        return _tack_layout.to_dataset(tree, dtype), []
     if tree.has("cell_grid"):
         raise NotImplementedError(
             "cell-grid partitions (vtkCellGrid's) are not read: read them with VTK's "

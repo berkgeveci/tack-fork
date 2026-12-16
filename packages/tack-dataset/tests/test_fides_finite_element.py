@@ -221,6 +221,9 @@ class _Producer:
         "data_sources": [{"name": "source", "type": "conduit"}]}})
 
     def __init__(self, points, blocks):
+        if not _has_prototype():
+            pytest.skip("needs Fides with the finite_element prototype (the tack layout "
+                        "replaces it)")
         self.node, self.keep = conduit.Node(), {}
         self.variable("points", points)
         self.meta("coordinates", "points")
@@ -243,6 +246,22 @@ class _Producer:
     def read(self):
         with tf.Reader(self.SCHEMA, {"source": self.node}) as reader:
             return reader.read()[0]
+
+
+_PROTOTYPE = []
+
+
+def _has_prototype():
+    """Whether the installed Fides has the finite_element prototype's data model."""
+    if not _PROTOTYPE:
+        try:
+            with tf.Reader(_Producer.SCHEMA, {"source": conduit.Node()}) as reader:
+                reader.read()
+        except RuntimeError as error:
+            _PROTOTYPE.append("Schema body must contain" not in str(error))
+        else:
+            _PROTOTYPE.append(True)
+    return _PROTOTYPE[0]
 
 
 def put(node, path, value):

@@ -44,6 +44,11 @@ def test_is_finite_element(tmp_path):
     assert not is_finite_element('{"grid": {"data_sources": []}}')
     assert is_finite_element(json.dumps({"m": {"datasets": [
         {"name": "a", "data_set": {}}, {"name": "b", "finite_element": {}}]}}))
+    tack_layout = {"geometry": {}, "cells": [], "fields": []}
+    assert is_finite_element(json.dumps({"mesh": tack_layout}))
+    assert is_finite_element(json.dumps({"m": {"datasets": [
+        {"name": "a", "data_set": {"coordinate_system": {}}},
+        {"name": "b", "data_set": tack_layout}]}}))
     path = tmp_path / "model.json"
     path.write_text('{"finite_element": {}}')
     assert is_finite_element(path)
@@ -159,6 +164,30 @@ def test_a_finite_element_model_gives_tack_data():
     data = out.dataset[0]
     assert data.num_cells == mixed.num_cells
     rows = producer.keep["b0_rows"]
+    assert data.topology.groups()[0].args[0]._buffer.address == rows.ctypes.data
+
+
+def test_the_tack_layout_gives_tack_data():
+    """A body with geometry, cells and fields (Fides' tack layout) gives a
+    vtkTackMeshData, whose rows are the producer's memory."""
+    _mesh_data()
+    from test_fides_tack_layout import _cube_data, _supported
+
+    if not _supported():
+        pytest.skip("needs Fides with the tack layout")
+    d, blocks, twin, cells = _cube_data()
+    schema = {"mesh": {"data_sources": [{"name": "source", "type": "conduit"}],
+                       "geometry": {"space": {"family": "H1", "order": 1}, "values": "points"},
+                       "cells": cells, "fields": []}}
+    reader = TackFidesReader()
+    reader.SetDataModel(json.dumps(schema))
+    reader.SetDataSourceNode("source", d.node)
+    reader.Update()
+    out = reader.GetOutputDataObject(0)
+    assert type(out).__name__ == "vtkTackMeshData"
+    data = out.dataset[0]
+    assert data.num_cells == twin.num_cells
+    rows = d.arrays["hexes/connectivity"][0]
     assert data.topology.groups()[0].args[0]._buffer.address == rows.ctypes.data
 
 

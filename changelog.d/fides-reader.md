@@ -17,6 +17,18 @@
   `L2` (one order or an order per cell), `Constant` and point or cell values,
   with units; a curved geometry; ghost marks, global ids and point, cell and
   face sets. Fides' array descriptors become Tack's implicit arrays.
+- `tack.interop.fides` reads Fides' tack layout, a schema body with `geometry`,
+  `cells` and `fields` (Fides' `docs/dev/tack-layout.md`): a structured grid
+  with implicit points, VTK's mixed cells, or blocks of one shape each; a
+  geometry of any order (its first values the points, a dof table per block);
+  fields in `H1`, `L2` (one order or an order per cell; cell data as
+  `Constant`), `points` and `cells`, with units; and `L2` fields at the
+  producer's own nodes (`basis: "nodal"`), read through `from_nodal`.
+- `tack.interop.catalyst.FidesChannelReader`: the reader ParaView's Catalyst
+  uses for a `fides_conduit` channel of the tack layout (or the
+  `finite_element` prototype), found through the entry points
+  `paraview.catalyst.fides_readers` that `tack-dataset` declares; its output is
+  a `vtkTackMeshData`.
 - `tack.interop.vtk.fides_reader.TackFidesReader`: Fides data in a VTK pipeline,
   read through `tack.interop.fides`. A regular data model gives VTK's data (a
   `vtkPartitionedDataSet`, or a named `vtkPartitionedDataSetCollection`), sharing

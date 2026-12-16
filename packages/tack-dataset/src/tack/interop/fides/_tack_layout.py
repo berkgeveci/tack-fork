@@ -1,0 +1,290 @@
+# SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""A partition of the tack layout's IR (``geometry``, ``cells`` and ``fields`` in
+spaces) as a Tack ``DataSet``: Fides' ``docs/dev/tack-layout.md``, "The IR".
+
+The layout is Tack's own: the geometry is an ``H1`` field (at order 1 its values
+are the points; above it, its first ``num_points`` values are, with a dof table
+per cell entry), cells are a list of entries (a structured grid, VTK's mixed
+cells, or blocks of one shape each), and a field's space says where its values
+are. Point-held values (``H1``, ``points``) are one array; cell-held values
+(``L2``, ``cells``) come per cell entry and are joined without a copy
+(``cell_block_values``).
+
+What is copied: cells' ghost marks and global ids when there are several entries
+(Tack keeps one array over the cells), an order per cell, an ``H1`` dof table when
+there are several entries, and a nodal field's values where ``from_nodal``
+converts them."""
+
+import numpy as np
+
+import tack
+
+from . import _descriptors as arrays
+from ._tree import shared
+
+#: Fides' cell shapes by the names of Tack's shape classes.
+_SHAPES = {"line": "Line", "triangle": "Triangle", "quad": "Quad", "tetrahedron": "Tetra",
+           "hexahedron": "Hexahedron", "wedge": "Wedge", "pyramid": "Pyramid"}
+
+
+def is_tack_layout(tree):
+    """Whether a partition is the tack layout's (``geometry`` and ``cells``) rather than
+    the regular IR's (``coordinate_system`` and ``cell_set``)."""
+    return tree.has("geometry") and not tree.has("coordinate_system")
+
+
+def _ids(tree, key):
+    """The ids at ``key`` as a flat i32 or i64 array: a leaf's memory, a descriptor's
+    values computed (a slot that needs them stored)."""
+    if arrays.is_descriptor(tree, key):
+        host = arrays.host(tree, key).reshape(-1)
+        owner = tree.owner if arrays.slice_of(tree[key]) is not None else None
+    else:
+        host, owner = tree.host(key).reshape(-1), tree.owner
+    if host.dtype not in (np.int32, np.int64):
+        host, owner = host.astype(np.int64), None
+    return shared(host, owner)
+
+
+def _shape(name, what):
+    from tack.dataset import shapes
+
+    if name not in _SHAPES:
+        raise NotImplementedError(f"{what}: cells of shape {name!r}")
+    return getattr(shapes, _SHAPES[name])
+
+
+def _topology(entries, num_points):
+    """The cells as a Tack topology, and each entry's ``(first cell, count)``."""
+    from tack.dataset import UnstructuredTopology
+    from tack.dataset.dataset import grid_topology
+
+    if not entries:
+        return UnstructuredTopology([], [0], [], num_points=num_points), []
+    kinds = ["structured" if e.has("structured") else
+             "mixed" if e.string("shape") == "mixed" else "blocks" for e in entries]
+    if ("structured" in kinds or "mixed" in kinds) and len(entries) > 1:
+        raise NotImplementedError(f"cells of {len(entries)} entries of kinds "
+                                  f"{sorted(set(kinds))}: a grid or mixed cells stand alone")
+    if kinds[0] == "structured":
+        dims = [int(d) for d in np.asarray(entries[0].value("structured/dims")).reshape(-1)]
+        start = [int(s) for s in np.asarray(entries[0].value("structured/start")).reshape(-1)]
+        topology = grid_topology(dims, offset=start)
+        return topology, [(0, topology.num_cells)]
+    if kinds[0] == "mixed":
+        topology = _mixed(entries[0], num_points)
+        return topology, [(0, topology.num_cells)]
+    rows, cells, first = [], [], 0
+    for i, entry in enumerate(entries):
+        shape = _shape(entry.string("shape"), f"cells/{i}")
+        ids = (_ids(entry, "connectivity") if entry.has("connectivity")
+               else tack.empty((0,), tack.i64, device="cpu"))
+        count = tack.arrays.size_of(ids) // shape.NUM_POINTS
+        rows.append((shape, ids))
+        cells.append((first, count))
+        first += count
+    return UnstructuredTopology.from_cell_blocks(rows, num_points=num_points), cells
+
+
+def _mixed(entry, num_points):
+    """VTK's cells: cell types, offsets and connectivity, shared where their types allow."""
+    from tack.arrays import ConstantArray
+    from tack.dataset import UnstructuredTopology
+    from tack.dataset.shapes import _BY_ID
+    from tack.interop.vtk import _small_polygons_as_shapes
+
+    from ._tree import scalar_type
+
+    connectivity = entry.host("connectivity").reshape(-1)
+    ids = connectivity.dtype if connectivity.dtype in (np.int32, np.int64) else np.int64
+    offsets = entry.host("offsets").reshape(-1)
+    owner = entry.owner
+    if offsets.dtype != ids:
+        offsets, owner_offsets = offsets.astype(ids), None
+    else:
+        owner_offsets = owner
+    if connectivity.dtype != ids:
+        connectivity, owner = connectivity.astype(ids), None
+    count = offsets.size - 1
+    if int(offsets[-1]) != connectivity.size:
+        raise ValueError(f"mixed cells of {int(offsets[-1])} points in all, a connectivity "
+                         f"of {connectivity.size}")
+    if arrays.is_descriptor(entry, "cell_types") and entry.string("cell_types/kind") == "constant":
+        value = int(np.asarray(entry.value("cell_types/value")).reshape(-1)[0])
+        types, present = ConstantArray(value, count, dtype=tack.u8), {value}
+    else:
+        host = arrays.host(entry, "cell_types").reshape(-1).astype(np.uint8, copy=False)
+        types, present = shared(host, entry.owner), set(np.unique(host).tolist())
+    unknown = sorted(present - set(_BY_ID) - {7})
+    if unknown:
+        raise NotImplementedError(f"VTK cell types {unknown} are not shapes Tack has")
+    offsets_t = shared(offsets, owner_offsets)
+    if 7 in present:
+        types = _small_polygons_as_shapes(types if not isinstance(types, ConstantArray)
+                                          else tack.array(np.full(count, 7, np.uint8)), offsets_t)
+    return UnstructuredTopology(types, offsets_t, shared(connectivity, owner),
+                                num_points=num_points, id_dtype=scalar_type(ids))
+
+
+def _per_cell(entries, cells, key):
+    """One array over every cell from the entries' ``key`` (absent: zeros), or ``None``
+    where no entry has one: an entry's own array where there is one entry, else
+    gathered (copied)."""
+    if not any(e.has(key) for e in entries):
+        return None
+    if len(entries) == 1:
+        return arrays.array(entries[0], key)
+    parts = [np.asarray(arrays.host(e, key)).reshape(-1) if e.has(key) else None
+             for e in entries]
+    kind = next(p.dtype for p in parts if p is not None)
+    return tack.array(np.concatenate([p if p is not None else np.zeros(n, kind)
+                                      for p, (_, n) in zip(parts, cells, strict=True)]))
+
+
+def to_dataset(tree, dtype):
+    """One partition of the tack layout as a Tack ``DataSet``."""
+    from tack.dataset import DataSet
+    from tack.dataset.ghosts import Ghosts, hidden_by_points
+    from tack.dataset.global_ids import GlobalIds
+
+    geometry = tree["geometry"]
+    if geometry.string("space/family", "H1") != "H1":
+        raise ValueError(f"the geometry is {geometry.string('space/family')}, not H1")
+    order = geometry.value("space/order", 1)
+    curved = order not in (None, 1)
+    if not curved:
+        positions = arrays.array(geometry, "values", dtype)
+    else:
+        n = geometry.value("num_points")
+        if n is None:
+            raise ValueError(f"a geometry of order {order} needs num_points (how many of its "
+                             "values are points)")
+        values = geometry.host("values")
+        positions = shared(values[: int(n)], geometry.owner, dtype)
+    num_points = tack.arrays.size_of(positions)
+    entries = tree.children("cells")
+    topology, cells = _topology(entries, num_points)
+    data = DataSet(topology, positions, dtype=dtype or tack.arrays.dtype_of(positions))
+
+    ghosts = _per_cell(entries, cells, "ghosts")
+    if ghosts is not None:
+        data.ghosts = hidden_by_points(topology, Ghosts(cells=ghosts))
+    ids = _per_cell(entries, cells, "global_ids")
+    if ids is not None:
+        data.global_ids = GlobalIds(cells=ids)
+    if curved:
+        data.geometry = _field(data, geometry, cells, dtype, "the geometry")
+    for field in tree.children("fields"):
+        name = field.string("name")
+        data.fields[name] = _field(data, field, cells, dtype, repr(name))
+    return data
+
+
+def _field(data, field, cells, dtype, what):
+    """One IR field (or the geometry) as a Tack ``Field`` of ``data``."""
+    import tack.dataset as td
+    from tack.dataset._cell_blocks import cell_block_values
+
+    family = field.string("space/family")
+    order = field.value("space/order")
+    basis = field.string("space/basis")
+    unit = field.string("units")
+    if field.string("space/node_order", "tack") != "tack":
+        raise NotImplementedError(f"{what}: dof-table rows in "
+                                  f"{field.string('space/node_order')!r} node order")
+    blocks = field.children("cell_blocks")
+    if blocks and len(blocks) != len(cells):
+        raise ValueError(f"{what}: {len(blocks)} entries of values for {len(cells)} entries "
+                         "of cells")
+    options = {} if basis is None or basis == "nodal" else {"basis": basis}
+
+    def per_block(key):
+        """The entries' ``key`` as one array over the cells, each entry's shared."""
+        parts, where = [], []
+        for b, (first, n) in zip(blocks, cells, strict=True):
+            if b.has(key):
+                parts.append(arrays.array(b, key, dtype))
+                where.append((first, n))
+            elif n:
+                raise ValueError(f"{what}: an entry of {n} cells without its {key}")
+        if not parts:
+            return tack.empty((0,), dtype or tack.f64, device="cpu")
+        return cell_block_values(parts, where) if len(parts) > 1 else parts[0]
+
+    def orders():
+        return np.concatenate([np.asarray(arrays.host(b, "orders")).reshape(-1)
+                               for b in blocks]).astype(np.int32) if blocks else np.zeros(
+                                   0, np.int32)
+
+    if family == "points":
+        return td.Field(td.Values(data, "points"), arrays.array(field, "values", dtype), unit)
+    if family == "cells":
+        return td.Field(td.Values(data, "cells"), per_block("values"), unit)
+    if family == "H1":
+        values = arrays.array(field, "values", dtype)
+        if order in (None, 1):
+            return td.Field(td.H1(data, **options), values, unit)
+        if order == "per_cell":
+            raise NotImplementedError(f"{what}: H1 with an order per cell")
+        tables = [_ids(b, "dof_table") for b in blocks if b.has("dof_table")]
+        if len(tables) != len([n for _, n in cells if n]):
+            raise ValueError(f"{what}: H1 of order {order} needs a dof table on every entry "
+                             "with cells")
+        widths = {tack.arrays.size_of(t) // n for t, (_, n) in zip(tables, cells) if n}
+        if len(widths) > 1:
+            raise NotImplementedError(f"{what}: dof tables of {sorted(widths)} nodes a cell "
+                                      "(Tack keeps one table of one node count)")
+        table = tables[0] if len(tables) == 1 else tack.array(np.concatenate(   # copied
+            [tack.arrays.to_host(t).reshape(-1) for t in tables]))
+        return td.Field(td.H1(data, order=int(order), dofs=table, **options), values, unit)
+    if family == "L2":
+        if basis == "nodal":
+            return _nodal(data, field, blocks, order, orders, unit, what)
+        if order == "per_cell":
+            space = td.L2(data, order=tack.array(orders()), **options)
+        elif order in (None, 0):
+            return td.Field(td.Constant(data), per_block("values"), unit)
+        else:
+            space = td.L2(data, order=int(order), layout="blocks", **options)
+        values = per_block("values")
+        if tack.arrays.size_of(values) != space.size:
+            raise ValueError(f"{what}: {space!r} holds {space.size} values, the entries "
+                             f"{tack.arrays.size_of(values)}")
+        return td.Field(space, values, unit)
+    raise NotImplementedError(f"{what}: a field of space family {family!r}")
+
+
+def _nodal(data, field, blocks, order, orders, unit, what):
+    """An ``L2`` field given at the producer's own nodes (``space/basis: "nodal"``, the
+    nodes at ``space/nodes/<shape>/<order>``, parametric coordinates on Tack's reference
+    cells), read into Tack's ``L2`` of the same polynomials by
+    ``tack.dataset.nodal.from_nodal``, exactly. Hexahedra at Gauss-Legendre points in
+    Tack's order keep the producer's array; anything else is converted."""
+    from tack.dataset.nodal import from_nodal
+
+    nodes = {}
+    for name in field.names("space/nodes"):
+        shape = _shape(name, what)
+        for key in field.names(f"space/nodes/{name}"):
+            if not key.isdigit():                         # "<order>_num_components"
+                continue
+            at = arrays.host(field[f"space/nodes/{name}"], key)
+            nodes.setdefault(name, {})[int(key)] = (
+                np.asarray(at, np.float64).reshape(-1, shape.DIMENSION))
+    if not nodes:
+        raise ValueError(f"{what}: a nodal basis without nodes (space/nodes/<shape>/<order>)")
+    if order == "per_cell":
+        order = orders()
+    elif order is None:
+        raise ValueError(f"{what}: a nodal basis needs an order")
+    else:
+        order = int(order)
+    parts = [b for b in blocks if b.has("values")]
+    if len(parts) == 1:
+        values = arrays.array(parts[0], "values")   # kept as it is where nothing converts
+    else:
+        values = np.concatenate([np.asarray(arrays.host(b, "values")) for b in parts]) \
+            if parts else np.zeros(0)
+    return from_nodal(data, values, order=order, nodes=nodes, unit=unit)

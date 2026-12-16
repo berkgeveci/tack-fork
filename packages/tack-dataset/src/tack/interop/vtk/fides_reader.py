@@ -65,24 +65,31 @@ def _model(data_model):
     return model if isinstance(model, dict) else None
 
 
+def _tack_layout(body):
+    """Whether a schema body is the tack layout's: it has a geometry and cells."""
+    return isinstance(body, dict) and "geometry" in body and "cells" in body
+
+
 def _finite_element_parts(data_model):
-    """``(whole, names)``: whether the data model is one finite-element dataset, and
-    the names of its ``datasets[]`` entries that are, as Fides reads them."""
+    """``(whole, names)``: whether the data model is one finite-element dataset (the
+    tack layout, or the ``finite_element`` prototype), and the names of its
+    ``datasets[]`` entries that are, as Fides reads them."""
     model = _model(data_model)
     if not model:
         return False, set()
     name, body = next(iter(model.items()))
-    if name == "finite_element":
+    if name == "finite_element" or _tack_layout(body):
         return True, set()
     datasets = body.get("datasets", []) if isinstance(body, dict) else []
     return False, {d.get("name") for d in datasets
-                   if isinstance(d, dict) and "finite_element" in d}
+                   if isinstance(d, dict) and ("finite_element" in d or _tack_layout(d)
+                                               or _tack_layout(d.get("data_set")))}
 
 
 def is_finite_element(data_model):
-    """Whether a Fides data model has finite-element data, as Fides reads it: the
-    top-level key ``finite_element``, or a ``datasets[]`` entry with a
-    ``finite_element`` body.
+    """Whether a Fides data model has finite-element data, as Fides reads it: a body
+    of the tack layout (a ``geometry`` and ``cells``), the prototype's top-level key
+    ``finite_element``, or a ``datasets[]`` entry with either.
 
     Parameters
     ----------

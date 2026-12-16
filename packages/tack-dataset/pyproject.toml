@@ -43,6 +43,12 @@ build-backend = "hatchling.build"
 packages = ["src/tack", "src/tack_expr"]
 
 # tack-dataset's deprecations (tack._deprecation's registry), declared without importing VTK.
+# ParaView's Catalyst makes a fides_conduit channel's producer of the reader a
+# package registers for its schema's data model (paraview.catalyst.fides_readers).
+[project.entry-points."paraview.catalyst.fides_readers"]
+tack_layout = "tack.interop.catalyst:FidesChannelReader"
+finite_element = "tack.interop.catalyst:FidesChannelReader"
+
 [project.entry-points."tack.deprecations"]
 tack-dataset = "tack.dataset._deprecations"
 

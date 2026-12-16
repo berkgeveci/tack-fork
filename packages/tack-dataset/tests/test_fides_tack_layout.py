@@ -1,0 +1,290 @@
+# SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Tests for tack.interop.fides on the tack layout: a Fides schema body with
+``geometry``, ``cells`` and ``fields`` (Fides' ``docs/dev/tack-layout.md``).
+
+Each test hands Fides a producer's Conduit node, reads it with
+``tack.interop.fides.Reader`` and checks the Tack dataset: a uniform grid's
+implicit points and grid cells, VTK's mixed cells, cell blocks against the same
+mesh built mixed (the twin), a curved geometry, and an ``L2`` field at the
+producer's own nodes. Arrays must be the producer's memory where nothing converts
+them.
+"""
+
+import json
+
+import numpy as np
+import pytest
+
+import tack
+import tack.dataset as td
+from tack.dataset import bases, shapes
+from tack.runtime.dispatch import env_flag
+
+try:
+    import conduit
+    import fides  # noqa: F401
+
+    from tack.interop import fides as tf
+except ImportError:
+    if env_flag("TACK_REQUIRE_FIDES"):
+        raise
+    tf = None
+
+H1 = {"family": "H1", "order": 1}
+L2_0 = {"family": "L2", "order": 0}
+
+
+class _Data:
+    """A producer's Conduit node in the layout of Fides' Conduit data source; its arrays
+    are set_external on memory kept here."""
+
+    def __init__(self):
+        self.node = conduit.Node()
+        self.arrays = {}
+
+    def variable(self, name, *blocks):
+        blocks = [np.ascontiguousarray(b) for b in blocks]
+        self.arrays[name] = blocks
+        base = "variables/" + name
+        if len(blocks) == 1:
+            self.node[base + "/shape"] = np.array(blocks[0].shape, dtype=np.int64)
+            self.node[base + "/data"].set_external(blocks[0].reshape(-1))
+        else:
+            for b in blocks:
+                entry = self.node.fetch(base + "/blocks").append()
+                entry["shape"] = np.array(b.shape, dtype=np.int64)
+                entry["data"].set_external(b.reshape(-1))
+        return name
+
+
+def _read(body, data):
+    schema = {"mesh": dict({"data_sources": [{"name": "source", "type": "conduit"}]}, **body)}
+    reader = tf.Reader(json.dumps(schema), sources={"source": data.node})
+    return reader.read()
+
+
+def _supported():
+    """Whether the installed Fides reads the tack layout."""
+    if tf is None:
+        return False
+    data = _Data()
+    data.variable("p", np.zeros((1, 3)))
+    try:
+        _read({"geometry": {"space": H1, "values": "p"}, "cells": [], "fields": []}, data)
+    except RuntimeError as error:
+        if "Schema body must contain" in str(error):
+            return False
+        raise
+    return True
+
+
+pytestmark = pytest.mark.skipif(not _supported(), reason="needs Fides with the tack layout")
+
+
+def _host(array):
+    return np.asarray(tack.arrays.to_host(array))
+
+
+def test_uniform_grid_reads_as_implicit_points_and_grid_cells():
+    """Two partitions of one image stacked along z: the points stay implicit, each
+    partition's origin from the whole grid's and its start."""
+    from tack.arrays import UniformCoordinates
+
+    d = _Data()
+    d.variable("dims", np.array([3, 3, 3]), np.array([3, 3, 3]))
+    d.variable("start", np.array([0, 0, 0]), np.array([0, 0, 2]))
+    d.variable("origin", np.array([1.0, 2.0, 3.0]))
+    d.variable("spacing", np.array([0.5, 0.5, 0.5]))
+    d.variable("density", np.arange(27.0), np.arange(27.0) + 100)
+    d.variable("pressure", np.arange(8.0), np.arange(8.0) + 10)
+    body = {
+        "geometry": {"space": H1, "values": {"kind": "uniform", "dims": "dims",
+                                             "origin": "origin", "spacing": "spacing",
+                                             "start": "start"}},
+        "cells": [{"shape": "hexahedron", "structured": {"dims": "dims", "start": "start"}}],
+        "fields": [{"name": "density", "space": H1, "values": "density"},
+                   {"name": "pressure", "space": L2_0, "values": "pressure"}],
+    }
+    pds = _read(body, d)
+    assert len(pds) == 2
+    second = pds[1]
+    assert isinstance(second.geometry.values, UniformCoordinates)
+    np.testing.assert_allclose(second.positions()[0], [1.0, 2.0, 4.0])
+    assert second.num_cells == 8
+    assert isinstance(second.fields["density"].space, td.H1)
+    assert isinstance(second.fields["pressure"].space, td.Constant)
+    np.testing.assert_array_equal(_host(second.fields["pressure"].values), np.arange(8.0) + 10)
+    np.testing.assert_allclose(td.integrate(second).measure, 1.0, rtol=1e-12)  # 1 x 1 x 1
+
+
+def test_mixed_cells():
+    d = _Data()
+    points = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0.5, 0.5, 1]], float)
+    d.variable("points", points)
+    d.variable("types", np.array([10, 10], np.uint8))
+    d.variable("offsets", np.array([0, 4, 8], np.int64))
+    d.variable("conn", np.array([0, 1, 2, 4, 0, 2, 3, 4], np.int64))
+    d.variable("t", np.arange(5.0))
+    body = {
+        "geometry": {"space": H1, "values": "points"},
+        "cells": [{"shape": "mixed", "cell_types": "types", "offsets": "offsets",
+                   "connectivity": "conn"}],
+        "fields": [{"name": "t", "space": H1, "units": "K", "values": "t"}],
+    }
+    data = _read(body, d)[0]
+    assert data.num_cells == 2
+    np.testing.assert_array_equal(_host(data.topology.connectivity), d.arrays["conn"][0])
+    assert data.fields["t"].unit is not None
+
+
+def _cube():
+    """A 2 x 2 x 2 cube of hexahedra cut into blocks: four hexahedra, two hexahedra's
+    tetrahedra, two hexahedra's wedges; its points, each block's rows, and the same
+    mesh mixed (the twin)."""
+    grid = td.uniform_grid((3, 3, 3), spacing=(0.5, 0.5, 0.5), dtype=tack.f64)
+    hexes = td.extract_cells(grid, np.arange(grid.num_cells))
+    rows = hexes.topology.connectivity.numpy().reshape(-1, 8)
+    points = hexes.positions()
+    every = td.tetrahedralize(hexes).topology.connectivity.numpy().reshape(-1, 4)
+    centres = points[every].mean(axis=1)
+    low, high = points[rows[4]].min(axis=0), points[rows[5]].max(axis=0)
+    tets = every[np.all((centres > low) & (centres < high), axis=1)]
+    wedges = np.concatenate([[h[[0, 1, 3, 4, 5, 7]], h[[1, 2, 3, 5, 6, 7]]] for h in rows[6:]])
+    blocks = [("hexes", "hexahedron", rows[:4]), ("tets", "tetrahedron", tets),
+              ("wedges", "wedge", wedges)]
+    ids = {"hexahedron": 12, "tetrahedron": 10, "wedge": 13}
+    types = np.concatenate([np.full(len(r), ids[s], np.uint8) for _, s, r in blocks])
+    sizes = np.concatenate([np.full(len(r), r.shape[1]) for *_, r in blocks])
+    twin = td.DataSet(td.UnstructuredTopology(
+        types, np.r_[0, np.cumsum(sizes)], np.concatenate([r.ravel() for *_, r in blocks]),
+        num_points=len(points)), points, dtype=tack.f64)
+    return points, blocks, twin
+
+
+def _cube_data():
+    points, blocks, twin = _cube()
+    d = _Data()
+    d.variable("points", points)
+    for name, _, rows in blocks:
+        d.variable(f"{name}/connectivity", rows)
+    cells = [{"name": n, "shape": s, "connectivity": f"{n}/connectivity"} for n, s, _ in blocks]
+    return d, blocks, twin, cells
+
+
+def test_cell_blocks_match_the_twin():
+    """Blocks of one shape each: the rows are the producer's memory, and a point
+    field and a cell field given per block integrate as the twin's."""
+    d, blocks, twin, cells = _cube_data()
+    x = np.asarray(twin.positions())
+    d.variable("t", x[:, 0] + 2 * x[:, 1] - x[:, 2])
+    for name, _, rows in blocks:
+        d.variable(f"{name}/q", np.full(len(rows), 2.0))
+    body = {
+        "geometry": {"space": H1, "values": "points"},
+        "cells": cells,
+        "fields": [{"name": "t", "space": H1, "values": "t"},
+                   {"name": "q", "space": L2_0, "values": "{block}/q"}],
+    }
+    data = _read(body, d)[0]
+    assert data.num_cells == twin.num_cells
+    twin.fields["t"] = td.Field(td.H1(twin), tack.array(d.arrays["t"][0]))
+    ours = td.integrate(data, ["t", "q"]).values
+    theirs = td.integrate(twin, ["t"]).values
+    np.testing.assert_allclose(ours["t"], theirs["t"], rtol=1e-12)
+    np.testing.assert_allclose(ours["q"], 2.0, rtol=1e-12)   # 2 over the unit cube
+
+
+def test_l2_of_an_order_per_cell():
+    d, blocks, twin, cells = _cube_data()
+    counts = {"hexahedron": lambda p: (p + 1) ** 3,
+              "tetrahedron": lambda p: (p + 1) * (p + 2) * (p + 3) // 6,
+              "wedge": lambda p: (p + 1) ** 2 * (p + 2) // 2}
+    for name, shape, rows in blocks:
+        orders = (np.arange(len(rows)) % 3).astype(np.int32)
+        d.variable(f"{name}/orders", orders)
+        d.variable(f"{name}/u", np.ones(sum(counts[shape](int(p)) for p in orders)))
+    body = {
+        "geometry": {"space": H1, "values": "points"},
+        "cells": cells,
+        "fields": [{"name": "u", "space": {"family": "L2", "order": "per_cell"},
+                    "values": "{block}/u", "orders": "{block}/orders"}],
+    }
+    data = _read(body, d)[0]
+    space = data.fields["u"].space
+    assert isinstance(space, td.L2) and space.varies
+    np.testing.assert_allclose(td.integrate(data, ["u"]).values["u"], 1.0, rtol=1e-12)
+
+
+@tack.func
+def _position(x):
+    return x
+
+
+def test_curved_geometry():
+    """A quadratic geometry in two blocks of hexahedra: its first values the points,
+    a dof table per block (as Tack numbers an H1 space by entity). The cube's
+    volume and a probe match the straight cube's."""
+    from tack.dataset.carry import _node_entries
+
+    grid = td.uniform_grid((3, 3, 3), spacing=(0.5, 0.5, 0.5), dtype=tack.f64)
+    hexes = td.extract_cells(grid, np.arange(grid.num_cells))
+    rows = hexes.topology.connectivity.numpy().reshape(-1, 8)
+    entity = td.H1(hexes, order=2, basis="equispaced")
+    nodes = td.interpolate(hexes, _position, entity, dtype=tack.vec(3, tack.f64)).values.numpy()
+    index, _, _, total = _node_entries(entity, tack.array(np.zeros(entity.size)))
+    table = index.numpy()[:total].reshape(-1, 27)
+    d = _Data()
+    d.variable("nodes", nodes)
+    d.variable("n_points", np.array([hexes.num_points]))
+    d.variable("a/connectivity", rows[:3])
+    d.variable("b/connectivity", rows[3:])
+    d.variable("a/dofs", table[:3])
+    d.variable("b/dofs", table[3:])
+    body = {
+        "geometry": {"space": {"family": "H1", "order": 2, "basis": "equispaced"},
+                     "values": "nodes", "num_points": "n_points", "dof_table": "{block}/dofs"},
+        "cells": [{"name": n, "shape": "hexahedron", "connectivity": f"{n}/connectivity"}
+                  for n in ("a", "b")],
+        "fields": [],
+    }
+    data = _read(body, d)[0]
+    assert data.geometry.space.order == 2 and data.num_points == hexes.num_points
+    np.testing.assert_allclose(td.integrate(data).measure, 1.0, rtol=1e-12)
+
+
+def test_l2_at_the_producers_nodes():
+    """An L2 field at the producer's own nodes (basis "nodal"): Gauss-Legendre
+    hexahedra in Tack's order, and tetrahedra and wedges at shuffled lattices. Read
+    through from_nodal, to_nodal gives the producer's values back."""
+    from tack.dataset.nodal import to_nodal
+
+    d, blocks, twin, cells = _cube_data()
+    rng = np.random.default_rng(3)
+    order = 2
+    nodes = {"hexahedron": np.asarray(bases.l2_nodes(shapes.Hexahedron, order,
+                                                     "gauss_legendre"))}
+    for name, cls in (("tetrahedron", shapes.Tetra), ("wedge", shapes.Wedge)):
+        lattice = np.asarray(bases.l2_nodes(cls, order))
+        nodes[name] = lattice[rng.permutation(len(lattice))]
+    for shape, at in nodes.items():
+        d.variable(f"nodes/{shape}", at)
+    values = {}
+    for name, shape, rows in blocks:
+        values[name] = rng.normal(size=len(rows) * len(nodes[shape]))
+        d.variable(f"{name}/u", values[name])
+    body = {
+        "geometry": {"space": H1, "values": "points"},
+        "cells": cells,
+        "fields": [{"name": "u",
+                    "space": {"family": "L2", "order": order, "basis": "nodal",
+                              "nodes": {s: {str(order): f"nodes/{s}"} for s in nodes}},
+                    "values": "{block}/u"}],
+    }
+    data = _read(body, d)[0]
+    field = data.fields["u"]
+    assert isinstance(field.space, td.L2)
+    back = to_nodal(field, {s: {order: at} for s, at in nodes.items()})
+    np.testing.assert_allclose(back, np.concatenate([values[n] for n, *_ in blocks]),
+                               rtol=0, atol=1e-10)
