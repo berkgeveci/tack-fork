@@ -254,6 +254,90 @@ def test_curved_geometry():
     np.testing.assert_allclose(td.integrate(data).measure, 1.0, rtol=1e-12)
 
 
+#: Each shape's corners on Tack's reference cell (a pyramid's in collapsed
+#: coordinates, its apex any point at t = 1).
+_REFERENCE = {
+    "hexahedron": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+                   [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+    "tetrahedron": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    "wedge": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1]],
+    "pyramid": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1]],
+}
+_CLASSES = {"hexahedron": shapes.Hexahedron, "tetrahedron": shapes.Tetra,
+            "wedge": shapes.Wedge, "pyramid": shapes.Pyramid}
+
+
+def _straight(shape, corners, ref):
+    """Points at reference coordinates ``ref`` of a straight cell with ``corners``."""
+    x, y, t = np.atleast_2d(ref).T
+    weights = {
+        "hexahedron": [(1 - x) * (1 - y) * (1 - t), x * (1 - y) * (1 - t), x * y * (1 - t),
+                       (1 - x) * y * (1 - t), (1 - x) * (1 - y) * t, x * (1 - y) * t, x * y * t,
+                       (1 - x) * y * t],
+        "tetrahedron": [1 - x - y - t, x, y, t],
+        "wedge": [(1 - x - y) * (1 - t), x * (1 - t), y * (1 - t), (1 - x - y) * t, x * t,
+                  y * t],
+        "pyramid": [(1 - x) * (1 - y) * (1 - t), x * (1 - y) * (1 - t), x * y * (1 - t),
+                    (1 - x) * y * (1 - t), t],
+    }[shape]
+    return np.stack(weights, axis=1) @ corners
+
+
+def _bend(p):
+    return np.stack([p[:, 0] + 0.1 * np.sin(2 * p[:, 1]), p[:, 1] + 0.05 * p[:, 0] * p[:, 2],
+                     p[:, 2] + 0.1 * p[:, 0] * p[:, 1]], axis=1)
+
+
+@tack.func
+def _bend_tack(p):
+    return tack.vec3(p[0] + 0.1 * tack.sin(2.0 * p[1]), p[1] + 0.05 * p[0] * p[2],
+                     p[2] + 0.1 * p[0] * p[1])
+
+
+def test_a_quadratic_geometry_of_every_shape():
+    """One cell of each solid shape, its quadratic nodes in Tack's order of the shape
+    (a dof table per block, of 27, 10, 18 and 18 nodes) and bent: Tack, which keeps
+    one table width, numbers them by entity, and gets the bend's interpolant."""
+    shift = np.array([2.0, 0.0, 0.0])
+    corners = {"hexahedron": np.array(_REFERENCE["hexahedron"], float),
+               "tetrahedron": np.array(_REFERENCE["tetrahedron"], float) + shift,
+               "wedge": np.array(_REFERENCE["wedge"], float) + 2 * shift,
+               "pyramid": np.array([[6, 0, 0], [7, 0, 0], [7, 1, 0], [6, 1, 0],
+                                    [6.5, 0.5, 1]], float)}
+    points = [p for c in corners.values() for p in c.tolist()]
+    n_points = len(points)
+    nodes, d, cells = list(points), _Data(), []
+    first = 0
+    for shape, c in corners.items():
+        row = []
+        for ref in np.asarray(bases.l2_nodes(_CLASSES[shape], 2)):
+            reference = np.array(_REFERENCE[shape], float)
+            hit = [i for i, r in enumerate(reference) if np.allclose(r, ref) or
+                   (shape == "pyramid" and i == 4 and abs(ref[2] - 1) < 1e-12)]
+            if hit:
+                row.append(first + hit[0])
+            else:
+                row.append(len(nodes))
+                nodes.append(_straight(shape, c, ref)[0].tolist())
+        d.variable(f"{shape}/connectivity", np.arange(first, first + len(c))[None, :])
+        d.variable(f"{shape}/dofs", np.array([row], np.int64))
+        cells.append({"name": shape, "shape": shape, "connectivity": f"{shape}/connectivity"})
+        first += len(c)
+    d.variable("nodes", _bend(np.array(nodes)))
+    d.variable("n_points", np.array([n_points]))
+    body = {
+        "geometry": {"space": {"family": "H1", "order": 2}, "values": "nodes",
+                     "num_points": "n_points", "dof_table": "{block}/dofs"},
+        "cells": cells,
+        "fields": [],
+    }
+    data = _read(body, d)[0]
+    straight = td.DataSet(data.topology, np.array(points), dtype=tack.f64)
+    want = td.interpolate(straight, _bend_tack, data.geometry.space,
+                          dtype=tack.vec(3, tack.f64)).values.numpy()
+    np.testing.assert_allclose(_host(data.geometry.values), want, rtol=0, atol=1e-14)
+
+
 def test_l2_at_the_producers_nodes():
     """An L2 field at the producer's own nodes (basis "nodal"): Gauss-Legendre
     hexahedra in Tack's order, and tetrahedra and wedges at shuffled lattices. Read

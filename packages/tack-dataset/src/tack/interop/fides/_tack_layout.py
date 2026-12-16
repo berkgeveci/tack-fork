@@ -22,7 +22,7 @@ import numpy as np
 import tack
 
 from . import _descriptors as arrays
-from ._tree import shared
+from ._tree import scalar_type, shared
 
 #: Fides' cell shapes by the names of Tack's shape classes.
 _SHAPES = {"line": "Line", "triangle": "Triangle", "quad": "Quad", "tetrahedron": "Tetra",
@@ -234,8 +234,9 @@ def _field(data, field, cells, dtype, what):
                              "with cells")
         widths = {tack.arrays.size_of(t) // n for t, (_, n) in zip(tables, cells) if n}
         if len(widths) > 1:
-            raise NotImplementedError(f"{what}: dof tables of {sorted(widths)} nodes a cell "
-                                      "(Tack keeps one table of one node count)")
+            # Shapes of different node counts: Tack keeps one table of one width, so the
+            # nodes go into its own space, numbered by entity (copied).
+            return _by_entity(data, field, blocks, cells, int(order), options, unit, dtype)
         table = tables[0] if len(tables) == 1 else tack.array(np.concatenate(   # copied
             [tack.arrays.to_host(t).reshape(-1) for t in tables]))
         return td.Field(td.H1(data, order=int(order), dofs=table, **options), values, unit)
@@ -254,6 +255,38 @@ def _field(data, field, cells, dtype, what):
                              f"{tack.arrays.size_of(values)}")
         return td.Field(space, values, unit)
     raise NotImplementedError(f"{what}: a field of space family {family!r}")
+
+
+def _by_entity(data, field, blocks, cells, order, options, unit, dtype):
+    """An ``H1`` field given as values and a dof table per block, of different widths
+    (hexahedra's 27 nodes beside tetrahedra's 10), as a field of Tack's own ``H1``
+    space of ``order``, numbered by entity: each cell's nodes, in its row's order
+    (Tack's lexicographic or lattice order), written where the space keeps them.
+    Copied. A node two cells share is written by both, with the same value from a
+    consistent producer."""
+    import tack.dataset as td
+    from tack.dataset.carry import _node_entries
+
+    host = np.asarray(field.host("values"))
+    space = td.H1(data, order=order, **options)
+    index, entry, _, total = _node_entries(space, tack.array(np.zeros(space.size)))
+    index = np.asarray(tack.arrays.to_host(index))[:total]
+    entry = np.asarray(tack.arrays.to_host(entry))
+    # One more slot than the space: where it keeps no value (a pyramid's face shared
+    # with a tetrahedron), index points past its end.
+    out = np.zeros((space.size + 1, *host.shape[1:]), host.dtype)
+    for b, (first, n) in zip(blocks, cells, strict=True):
+        if not n:
+            continue
+        table = np.asarray(arrays.host(b, "dof_table")).reshape(n, -1).astype(np.int64)
+        at = entry[first:first + n, None] + np.arange(table.shape[1])[None, :]
+        out[index[at].reshape(-1)] = host[table.reshape(-1)]
+    out = out[: space.size]
+    if dtype is not None and out.dtype.kind == "f":
+        out = out.astype(dtype.numpy_dtype)
+    element = scalar_type(out.dtype) if out.ndim == 1 else tack.vec(out.shape[1],
+                                                                     scalar_type(out.dtype))
+    return td.Field(space, tack.array(out, dtype=element), unit)
 
 
 def _nodal(data, field, blocks, order, orders, unit, what):
