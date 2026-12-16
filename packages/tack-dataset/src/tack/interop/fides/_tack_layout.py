@@ -14,7 +14,8 @@ are. Point-held values (``H1``, ``points``) are one array; cell-held values
 
 What is copied: cells' ghost marks and global ids when there are several entries
 (Tack keeps one array over the cells), the points' when they are not ``u8`` and
-``i64`` or are a descriptor, an order per cell, an ``H1`` dof table when
+``i64`` or are a descriptor, an AMR box's values where the boxes have ghost layers or
+blocked components, an order per cell, an ``H1`` dof table when
 there are several entries, and a nodal field's values where ``from_nodal``
 converts them."""
 
@@ -207,6 +208,98 @@ def to_dataset(tree, dtype):
     for s in tree.children("sets"):
         data.sets[s.string("name")] = _set(data, s, cells, shapes_)
     return data
+
+
+def to_amr(item, dtype):
+    """An item whose ``hierarchy`` is block-structured AMR as a Tack ``AMRDataSet``:
+    each partition's boxes, a box a ``DataSet`` of an image, its fields views of its
+    block's arrays between the box's offsets. Copied: a box's values when the boxes
+    have ghost layers (``AMRDataSet`` takes none: the interior is kept) or blocked
+    components (a box's components one after another, joined into tuples)."""
+    from tack.arrays import UniformCoordinates
+    from tack.dataset import AMRDataSet, DataSet, StructuredTopology
+
+    hierarchy = item["hierarchy"]
+    width = int(hierarchy.value("ratios_num_components", 1) or 1)
+    ratios = (np.asarray(hierarchy.host("ratios"), np.int64).reshape(-1, width)
+              if hierarchy.has("ratios") else np.zeros((0, width), np.int64))
+    every = np.asarray(hierarchy.host("boxes/hi"), np.int64).reshape(-1, 3)
+    every_lo = np.asarray(hierarchy.host("boxes/lo"), np.int64).reshape(-1, 3)
+    d = 3 if np.any(~((every_lo[:, 2] == 0) & (every[:, 2] == -1))) else 2
+    levels, domain = [[] for _ in range(len(ratios) + 1)], None
+    for partition in item.children("partitions"):
+        lattice = partition["geometry"]["values"]
+        if lattice.string("kind") != "uniform":
+            raise ValueError("an AMR hierarchy's geometry is level 0's uniform lattice")
+        origin = np.asarray(lattice.host("origin") if lattice.has("origin") else np.zeros(3),
+                            float)
+        spacing = np.asarray(lattice.host("spacing") if lattice.has("spacing") else np.ones(3),
+                             float)
+        dims = np.asarray(lattice.host("dims"), np.int64)
+        domain = ((0,) * d, tuple(int(n) - 1 for n in dims[:d]))
+        entry = partition.children("cells")[0]
+        lo = np.asarray(entry.host("boxes/lo"), np.int64).reshape(-1, 3)
+        hi = np.asarray(entry.host("boxes/hi"), np.int64).reshape(-1, 3)
+        level = np.asarray(entry.host("boxes/level"), np.int64).reshape(-1)
+        g = int(entry.value("ghost_layers", 0) or 0)
+        fields = list(partition.children("fields"))
+        for k in range(len(level)):
+            lvl = int(level[k])
+            refine = np.prod(np.broadcast_to(ratios[:lvl], (lvl, 3)) if lvl else np.ones((1, 3)),
+                             axis=0)
+            h = spacing / refine
+            cells = tuple(int(n) for n in (hi[k] - lo[k] + 1)[:d])
+            points = tuple(n + 1 for n in cells)
+            topology = StructuredTopology(points, offset=tuple(int(x) for x in lo[k][:d]))
+            corner = origin + lo[k] * h
+            coords = UniformCoordinates(points, tuple(corner[:d]), tuple(h[:d]))
+            data = DataSet(topology, coords, dtype=dtype or tack.f64)
+            for field in fields:
+                data.fields[field.string("name")] = _amr_field(data, field, k, cells, g, d,
+                                                               dtype)
+            levels[lvl].append(data)
+    return AMRDataSet(levels, [tuple(int(x) for x in r[:d]) if width > 1 else int(r[0])
+                               for r in ratios], domain=domain)
+
+
+def _amr_field(data, field, k, cells, g, d, dtype):
+    """Box ``k``'s values of an AMR ``field`` as a Tack ``Field`` on ``data``."""
+    import tack.dataset as td
+
+    family = field.string("space/family")
+    cell_held = family in ("L2", "cells")
+    holder = field.children("cell_blocks")[0] if cell_held else field
+    offsets = np.asarray(holder.host("offsets"), np.int64)
+    start, end = int(offsets[k]), int(offsets[k + 1])
+    values = holder.host("values")
+    blocked = holder.string("component_layout") == "blocked"
+    if blocked:
+        c = int(holder.value("components"))
+        box = np.asarray(values).reshape(-1)[start * c:end * c].reshape(c, end - start).T
+    else:
+        box = np.asarray(values)[start:end]
+    copied = blocked
+    if g:
+        n = [m + (0 if cell_held else 1) for m in cells]
+        grown = [m + 2 * g for m in n]
+        shaped = box.reshape((*reversed(grown), *box.shape[1:]))
+        inner = tuple(slice(g, g + m) for m in reversed(n))
+        box = shaped[inner].reshape((-1, *box.shape[1:]))
+        copied = True
+    box = np.ascontiguousarray(box)
+    if copied:
+        scalar = scalar_type(box.dtype)
+        values = tack.array(box, scalar if box.ndim == 1 else tack.vec(box.shape[1], scalar))
+    else:
+        values = shared(box, holder.owner, dtype)
+    unit = field.string("units")
+    if family == "L2":
+        return td.Field(td.Constant(data), values, unit)
+    if family == "cells":
+        return td.Field(td.Values(data, "cells"), values, unit)
+    if family == "points":
+        return td.Field(td.Values(data, "points"), values, unit)
+    return td.Field(td.H1(data), values, unit)
 
 
 def _set(data, s, cells, shapes_):

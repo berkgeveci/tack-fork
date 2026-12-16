@@ -61,8 +61,9 @@ def to_dataset(ir, dtype=None):
 
     Returns
     -------
-    PartitionedDataSet or dict
-        A ``PartitionedDataSet`` of the partitions of an IR of one unnamed item;
+    PartitionedDataSet or AMRDataSet or dict
+        A ``PartitionedDataSet`` of the partitions of an IR of one unnamed item
+        (an ``AMRDataSet`` of its boxes when the item has an AMR ``hierarchy``);
         otherwise a ``dict`` of them by item name (``"item<i>"`` for an item
         without one).
 
@@ -102,14 +103,19 @@ def _convert(ir, dtype):
         for i, item in enumerate(root.children("items")):
             name = item.string("name")
             named = named or name is not None
+            key = name if name is not None else f"item{i}"
+            if key in out:
+                key = f"{key}#{i}"
+            if item.has("hierarchy"):
+                from . import _tack_layout
+
+                out[key] = _tack_layout.to_amr(item, dtype)       # an AMRDataSet
+                continue
             pieces = []
             for partition in item.children("partitions"):
                 piece, dropped = _partition(partition, dtype)
                 pieces.append(piece)
                 left_out += dropped
-            key = name if name is not None else f"item{i}"
-            if key in out:
-                key = f"{key}#{i}"
             out[key] = PartitionedDataSet(pieces)
     if len(out) == 1 and not named:
         return next(iter(out.values())), left_out

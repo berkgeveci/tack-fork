@@ -25,6 +25,10 @@
   `Constant`), `points` and `cells`, with units; and `L2` fields at the
   producer's own nodes (`basis: "nodal"`), read through `from_nodal`; ghost
   marks and global ids of cells (a cell entry's) and of points (the geometry's).
+  An item with a block-structured AMR `hierarchy` is an `AMRDataSet`: a box an
+  image at its level's spacing, its fields views of its block's arrays (the
+  interior copied where boxes have ghost layers, AMReX's blocked components
+  joined into tuples).
 - `tack.interop.catalyst.FidesChannelReader`: the reader ParaView's Catalyst
   uses for a `fides_conduit` channel of the tack layout (or the
   `finite_element` prototype), found through the entry points

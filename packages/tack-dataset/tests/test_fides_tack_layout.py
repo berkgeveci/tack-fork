@@ -200,6 +200,83 @@ def test_a_group_of_datasets_named_in_the_data():
     np.testing.assert_array_equal(_host(ions.fields["weight"].values), [2.0, 3.0])
 
 
+def _amr_body(d):
+    """Fides' AMR test hierarchy: two levels over two blocks (writing ranks), block 0
+    a level-0 box and the level-1 box refining part of it, block 1 a second level-0
+    box; density on cells, phi on points, velocity blocked (AMReX's layout)."""
+    d.variable("domain_dims", np.array([5, 5, 5]))
+    d.variable("origin", np.array([1.0, 2.0, 3.0]))
+    d.variable("dx0", np.ones(3))
+    d.variable("ratios", np.array([2]))
+    d.variable("box_lo", np.array([[0, 0, 0], [0, 0, 0]]), np.array([[0, 0, 2]]))
+    d.variable("box_hi", np.array([[3, 3, 1], [3, 3, 3]]), np.array([[3, 3, 3]]))
+    d.variable("box_level", np.array([0, 1]), np.array([0]))
+    d.variable("density", np.arange(96.0), np.arange(32.0) + 1000)
+    d.variable("phi", np.arange(200.0), np.arange(75.0))
+    d.variable("velocity", np.arange(3 * 96.0), np.arange(3 * 32.0))
+    return {
+        "geometry": {"space": H1, "values": {"kind": "uniform", "dims": "domain_dims",
+                                             "origin": "origin", "spacing": "dx0"}},
+        "cells": [{"shape": "hexahedron",
+                   "boxes": {"lo": "box_lo", "hi": "box_hi", "level": "box_level"}}],
+        "hierarchy": {"kind": "amr", "ratios": "ratios"},
+        "fields": [
+            {"name": "density", "space": L2_0, "values": "density"},
+            {"name": "phi", "space": H1, "values": "phi"},
+            {"name": "velocity", "space": L2_0, "components": 3,
+             "component_layout": "blocked", "values": "velocity"}],
+    }
+
+
+def test_amr_hierarchy():
+    """Fides' AMR boxes as a Tack AMRDataSet: a box an image at its level's spacing,
+    its fields views of its block's arrays (a copy for blocked components)."""
+    d = _Data()
+    body = _amr_body(d)
+    try:
+        amr = _read(body, d)
+    except RuntimeError as error:
+        if "Unknown key" not in str(error) and "not one of" not in str(error):
+            raise
+        pytest.skip("needs Fides with AMR")
+    assert isinstance(amr, td.AMRDataSet)
+    boxes = list(amr)
+    assert sorted(level for level, _ in boxes) == [0, 0, 1]
+    fine = next(box for level, box in boxes if level == 1)
+    np.testing.assert_allclose(fine.positions()[1], [1.5, 2.0, 3.0])     # spacing 0.5
+    np.testing.assert_array_equal(_host(fine.fields["density"].values), np.arange(32.0, 96.0))
+    second = [box for level, box in boxes if level == 0][1]
+    assert second.fields["density"].values._buffer.address == d.arrays["density"][1].ctypes.data
+    np.testing.assert_allclose(second.positions()[0], [1.0, 2.0, 5.0])
+    velocity = _host(fine.fields["velocity"].values)
+    np.testing.assert_array_equal(velocity[0], [96.0, 96 + 64.0, 96 + 128.0])  # after box 0
+
+
+def test_amr_ghost_layers_are_left_out():
+    """A 2D hierarchy with a ghost layer: each box's interior (AMRDataSet takes no
+    ghost cells)."""
+    d = _Data()
+    d.variable("domain_dims", np.array([5, 5, 1]))
+    d.variable("box_lo", np.array([[0, 0, 0]]))
+    d.variable("box_hi", np.array([[3, 3, -1]]))
+    rho = np.arange(36.0).reshape(6, 6)              # (4 + 2) x (4 + 2), y slowest
+    d.variable("rho", rho.reshape(-1))
+    body = {"geometry": {"space": H1, "values": {"kind": "uniform", "dims": "domain_dims"}},
+            "cells": [{"shape": "quad", "boxes": {"lo": "box_lo", "hi": "box_hi"},
+                       "ghost_layers": 1}],
+            "hierarchy": {"kind": "amr"},
+            "fields": [{"name": "rho", "space": L2_0, "values": "rho"}]}
+    try:
+        amr = _read(body, d)
+    except RuntimeError as error:
+        if "Unknown key" not in str(error) and "not one of" not in str(error):
+            raise
+        pytest.skip("needs Fides with AMR")
+    (level, box), = list(amr)
+    assert box.num_cells == 16
+    np.testing.assert_array_equal(_host(box.fields["rho"].values), rho[1:5, 1:5].reshape(-1))
+
+
 def _cube():
     """A 2 x 2 x 2 cube of hexahedra cut into blocks: four hexahedra, two hexahedra's
     tetrahedra, two hexahedra's wedges; its points, each block's rows, and the same
