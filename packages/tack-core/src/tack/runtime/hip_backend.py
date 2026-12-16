@@ -53,6 +53,7 @@ from tack.runtime.kernel_utils import (
     new_kernel_cache,
 )
 from tack.runtime.reductions import REDUCTION_IDENTITIES, empty_reduction, reduce_numpy
+from tack.runtime.residency import Resident, holding, init_residency, resident
 
 _HIP_SUPPORTED_DTYPES = frozenset({i8, u8, i16, u16, i32, u32, i64, u64, f32, f64})
 import hip as _hip_python
@@ -363,8 +364,9 @@ def _queue(device=None):
     return queue
 
 
-class HIPBuffer(DeviceBuffer):
-    """Device-resident buffer backed by a HIP device pointer.
+class _HIPStorage(DeviceBuffer):
+    """Device-resident buffer backed by a HIP device pointer (`HIPBuffer`, which
+    adds spilling to host memory).
 
     Data lives on the GPU. Everything that touches it goes through its
     device's stream, in order with the launches: ``from_numpy`` and ``fill``
@@ -395,33 +397,56 @@ class HIPBuffer(DeviceBuffer):
         # ``allocate_mpi_array``), whose UCX may not know pool memory, is plain
         # hipMalloc's and goes back to hipFree.
         self._pooled = queue.pooled if pooled is None else (pooled and queue.pooled)
-        cache = queue.cache if pooled is None else None
+        self._cached = pooled is None and queue.cache is not None
+        self._capacity = None
+        # Not cleared, nor is a buffer the cache gives back: a new array's
+        # contents are unspecified (`tack.empty`); TACK_FILL_NEW or debug mode
+        # fills it (`array._filled_new`).
+        self._device_ptr = self._new_memory()
+
+    def _new_memory(self):
+        """Device memory for this buffer's bytes: its pointer (and, from the
+        cache, `_capacity`)."""
+        queue = self._queue
+        cache = queue.cache if self._cached else None
         # hip-python returns None for a zero-byte request, which a launch
         # cannot pass as a pointer; an empty array gets one byte it never
         # reads, as on CUDA and Level Zero.
         size = max(self._nbytes, 1)
-        self._capacity = None
         with _on_device(queue.device):
             err = hip.hipError_t.hipSuccess
             if self._pooled:
-                err, self._device_ptr = hip.hipMallocAsync(size, queue.stream)
+                err, ptr = hip.hipMallocAsync(size, queue.stream)
             elif cache is not None:
                 self._capacity = size = cache.capacity(size)
-                self._device_ptr = cache.take(size)
-                if self._device_ptr is None:
-                    err, self._device_ptr = hip.hipMalloc(size)
+                ptr = cache.take(size)
+                if ptr is None:
+                    err, ptr = hip.hipMalloc(size)
                     if (err != hip.hipError_t.hipSuccess and cache.held
                             and err == hip.hipError_t.hipErrorOutOfMemory):
                         cache.clear()           # what the cache holds, back first
-                        err, self._device_ptr = hip.hipMalloc(size)
+                        err, ptr = hip.hipMalloc(size)
             else:
-                err, self._device_ptr = hip.hipMalloc(size)
+                err, ptr = hip.hipMalloc(size)
             if err != hip.hipError_t.hipSuccess and err == hip.hipError_t.hipErrorOutOfMemory:
                 raise DeviceMemoryError(f"HIP is out of memory for {self._nbytes} bytes")
             _check_hip(err)
-            # Not cleared, nor is a buffer the cache gives back: a new array's
-            # contents are unspecified (`tack.empty`); TACK_FILL_NEW or debug mode
-            # fills it (`array._filled_new`).
+        return ptr
+
+    def _free_memory(self, ptr):
+        """Free ``ptr`` after the work queued so far, which may still use it: back
+        to the cache (its next array's work is queued after every launch queued
+        so far), in stream order to the pool, or by ``hipFree``, which waits for
+        the device."""
+        capacity = getattr(self, "_capacity", None)
+        if capacity is not None and not self._shared:
+            self._queue.cache.give(ptr, capacity)
+            return
+        with self._on_device():
+            if getattr(self, "_pooled", self._queue.pooled):
+                hip.hipFreeAsync(ptr, self._stream)
+            else:
+                hip.hipFree(ptr)
 
     @property
     def _stream(self):
@@ -552,23 +577,21 @@ class HIPBuffer(DeviceBuffer):
         return self._nbytes
 
     def __del__(self):
-        if hasattr(self, '_device_ptr') and getattr(self, '_owned', True):
+        ptr = self._owned_pointer()         # None while spilled: nothing to free
+        if ptr is not None and getattr(self, '_owned', True):
             try:
-                capacity = getattr(self, "_capacity", None)
-                if capacity is not None and not self._shared:
-                    # Back to the cache: its next array's work is queued after
-                    # every launch queued so far, which may still use it.
-                    self._queue.cache.give(self._device_ptr, capacity)
-                    return
-                with self._on_device():
-                    if getattr(self, "_pooled", self._queue.pooled):
-                        # In stream order: after every launch queued so far,
-                        # which may still be using this memory.
-                        hip.hipFreeAsync(self._device_ptr, self._stream)
-                    else:
-                        hip.hipFree(self._device_ptr)
+                self._free_memory(ptr)
             except Exception:
                 pass
+
+
+class HIPBuffer(Resident, _HIPStorage):
+    """Device-resident buffer backed by a HIP device pointer, which Tack may
+    spill to host memory when the device runs out (`tack.runtime.residency`).
+
+    Data lives on the GPU. Everything that touches it goes through its
+    device's stream, in order with the launches (`_HIPStorage`).
+    """
 
 
 # hipRTC's options. It compiles for the current device's architecture.
@@ -769,14 +792,14 @@ class HIPTextureImage:
         # just before dstPos.
         copy_params = hip.hipMemcpy3DParms()
         src = copy_params.srcPtr
-        src.ptr = array._buffer.device_ptr
         src.pitch, src.xsize, src.ysize = W * 4, W, H
         _set_handle(copy_params.dstPos.as_c_void_p().value
                     - ctypes.sizeof(ctypes.c_void_p), self._array)
         ext = copy_params.extent
         ext.width, ext.height, ext.depth = W, H, D
         copy_params.kind = hip.hipMemcpyKind.hipMemcpyDeviceToDevice
-        with _on_device(self._hip_device):
+        with resident((array._buffer,)), _on_device(self._hip_device):
+            src.ptr = array._buffer.device_ptr
             _check_hip(hip.hipMemcpy3DAsync(copy_params, array._buffer._stream))
 
     def __del__(self):
@@ -892,6 +915,7 @@ class HIPBackend(GPUBackend):
         with _BoundDevice(ordinal):
             self._query_device()
         self._cache = new_kernel_cache()  # Kernel -> {variant_key: CompiledHIPKernel}
+        init_residency(self)              # spilling to host memory (`residency`)
 
     def _query_device(self):
         """The device's capabilities, limits and queue, with it current."""
@@ -1021,6 +1045,12 @@ class HIPBackend(GPUBackend):
     def allocate_array(self, dtype: ScalarType, shape: tuple[int, ...],
                         exportable: bool = False) -> HIPBuffer:
         return HIPBuffer(dtype.numpy_dtype, shape, getattr(self, "_queue", None))
+
+    @property
+    def spills(self) -> bool:
+        """Arrays are spilled to host memory when the device runs out, or past a
+        budget: not on an APU (MI300A), whose memory is the host's."""
+        return not self.integrated
 
     def release_memory(self):
         """Free the buffers this device's cache holds."""
@@ -1268,18 +1298,21 @@ class HIPBackend(GPUBackend):
         block_dim = 256
         grid_dim = (n + block_dim - 1) // block_dim
 
-        # Dispatch
-        in_ptr = ctypes.c_void_p(int(array._buffer.device_ptr))
-        out_ptr = ctypes.c_void_p(int(out_buf.device_ptr))
-        n_val = ctypes.c_longlong(n)
-        args = (ctypes.c_void_p * 3)()
-        args[0] = ctypes.addressof(in_ptr)
-        args[1] = ctypes.addressof(out_ptr)
-        args[2] = ctypes.addressof(n_val)
+        # Dispatch: the input pinned and resident from its pointer read until
+        # the launch is queued, not through the wait for the result, so other
+        # threads go on launching meanwhile.
+        with holding(self, (array._buffer,)):
+            in_ptr = ctypes.c_void_p(int(array._buffer.device_ptr))
+            out_ptr = ctypes.c_void_p(int(out_buf.device_ptr))
+            n_val = ctypes.c_longlong(n)
+            args = (ctypes.c_void_p * 3)()
+            args[0] = ctypes.addressof(in_ptr)
+            args[1] = ctypes.addressof(out_ptr)
+            args[2] = ctypes.addressof(n_val)
 
-        _check_hip(hip.hipModuleLaunchKernel(
-            func, grid_dim, 1, 1, block_dim, 1, 1,
-            block_dim * 4, self._stream, args, 0))
+            _check_hip(hip.hipModuleLaunchKernel(
+                func, grid_dim, 1, 1, block_dim, 1, 1,
+                block_dim * 4, self._stream, args, 0))
 
         result = out_buf.to_numpy()         # queued after the launch, and waited for
         return float(result[0])

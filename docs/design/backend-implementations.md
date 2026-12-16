@@ -656,10 +656,16 @@ Since the pack arrays belong to the variant, two threads dispatching the
 same variant at once would each write their arguments into the same
 buffers, and a launch could run with the other call's scalars. Reproduced
 on CUDA with four threads, 248 of 400 dispatches computed with another
-thread's scalars. CUDA and HIP therefore hold `KernelVariant.dispatch_lock`
+thread's scalars. CUDA and HIP therefore held `KernelVariant.dispatch_lock`
 from the pack update until the launch is queued, so different variants
-still dispatch concurrently; uncontended, the lock cost about 0.25 µs
-against a 95 µs CUDA dispatch. Level Zero takes its backend-wide
+still dispatched concurrently; uncontended, the lock cost about 0.25 µs
+against a 95 µs CUDA dispatch. Since spilling (#387, `runtime/residency.py`)
+they hold the backend's residency lock over the same span instead, which
+also keeps an argument from being spilled between its pointer read and the
+launch: one lock per launch as before, but launches of different variants
+from different threads now wait for each other's binding and queueing (a
+few microseconds). Warm CUDA launches measured the same as before on
+mustafar (37-38 µs with one array, 45-46 with six, 2026-12-15). Level Zero takes its backend-wide
 `_launch_lock` instead (see [Level Zero](#level-zero)). Metal launches own
 their argument buffer and scalars and encode one at a time under the
 backend's batch lock. The CPU binds arguments per call and takes no lock.

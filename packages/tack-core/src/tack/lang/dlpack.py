@@ -383,13 +383,15 @@ def array_to_dlpack(array, versioned=False):
     Only the versioned form carries the read-only flag, so a non-writable
     array exported the legacy way arrives as writable.
     """
-    device_type, device_id, data_ptr = _get_device_info(array)
     # The consumer reads the storage at once, on its own stream or queue, may keep
     # reading it after later launches, and may write it: complete the queued
     # launches now and every later one that uses it (the GPU backends), and mark
     # it written outside Tack. Only a capsule that leaves does this; a device
-    # query (`dlpack_device`) shares nothing.
+    # query (`dlpack_device`) shares nothing. Shared first, since sharing an
+    # array a device may spill restores it and never spills it again
+    # (`residency.Resident.share`), so the pointer read next stays valid.
     array._buffer.share()
+    device_type, device_id, data_ptr = _get_device_info(array)
 
     dl_dtype = _DTYPE_TO_DLPACK.get(array.scalar_dtype)
     if dl_dtype is None:

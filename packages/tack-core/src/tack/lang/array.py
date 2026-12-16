@@ -41,7 +41,7 @@ from tack.lang.types import (
     mat,
     vec,
 )
-from tack.runtime import memory_stats
+from tack.runtime import memory_stats, residency
 
 
 class DeviceBuffer:
@@ -263,7 +263,10 @@ _VIEW_CLASSES: dict = {}
 #: (the write count, being shared, written outside Tack), what frees or recycles the allocation, and
 #: values cached for the root's own pointer.
 _NOT_VIEWED = frozenset({"version", "_shared", "_external_writes", "_owned", "_pool", "_capacity", "_export_buf",
-                         "_address", "_span", "starts_zeroed", "_copies"})
+                         "_address", "_span", "starts_zeroed", "_copies",
+                         # what a root that spills keeps (`residency.Resident`)
+                         "_ptr", "_spiller", "_spilled", "_host", "_host_version", "_pins",
+                         "_used", "_copy"})
 
 
 def _view_class(root_class):
@@ -1568,26 +1571,33 @@ def _check_dtype(backend, scalar):
 
 
 def _allocate(backend, dtype, shape, copy=False, **options):
-    """``backend.allocate_array``, collecting Python's garbage and trying once more
-    if the device is out of memory (``DeviceMemoryError``; NumPy's
-    ``MemoryError`` on the CPU). A dropped array in a reference cycle -- a
-    topology's cached locator holds a dataset of it -- keeps its memory until
-    the cycle collector runs, and that collector counts objects, not device
-    memory: a 16 GB GPU ran out with dropped meshes still on it. The wait
-    lets frees a backend defers (Level Zero's, a device without memory
-    pools) complete before the retry, and buffers the collection returned to
-    a backend's cache (HIP's, Metal's) are freed (``release_memory``). The
-    buffer is counted on its device (`tack.runtime.memory_stats`)."""
-    try:
-        buffer = backend.allocate_array(dtype, shape, **options)
-    except MemoryError:
-        import gc
-
-        gc.collect()
-        backend.synchronize()
-        backend.release_memory()        # what the collection gave back to a cache
-        buffer = backend.allocate_array(dtype, shape, **options)
-    return _filled_new(memory_stats.counted(backend, buffer, copy), dtype)
+    """``backend.allocate_array``, with room made for it (`residency.allocate`):
+    on a device out of memory (``DeviceMemoryError``; NumPy's ``MemoryError`` on
+    the CPU) it collects Python's garbage and tries once more, and on a device
+    that spills (CUDA, HIP, Level Zero, not integrated) it then spills arrays to
+    host memory until the allocation succeeds or nothing is left to spill; with
+    a budget (`tack.set_memory_budget`) it spills before the allocation would
+    pass it. A dropped array in a reference cycle -- a topology's cached locator
+    holds a dataset of it -- keeps its memory until the cycle collector runs,
+    and that collector counts objects, not device memory: a 16 GB GPU ran out
+    with dropped meshes still on it. The buffer is counted on its device
+    (`tack.runtime.memory_stats`), and one the device may spill is registered
+    (`residency.register`; not exportable memory, which is handed out)."""
+    buffer = failed = None
+    if not memory_stats.budgets or memory_stats._count_of(backend).budget is None:
+        try:
+            buffer = backend.allocate_array(dtype, shape, **options)
+        except MemoryError:
+            failed = True
+    if buffer is None:
+        nbytes = int(math.prod(shape)) * dtype.numpy_dtype.itemsize
+        buffer = residency.allocate(backend, nbytes,
+                                    lambda: backend.allocate_array(dtype, shape, **options),
+                                    failed)
+    memory_stats.counted(backend, buffer, copy)
+    if backend.spills and not options.get("exportable"):
+        residency.register(backend, buffer, copy)
+    return _filled_new(buffer, dtype)
 
 
 #: ``TACK_FILL_NEW=off``: no fill, debug mode's included (unset leaves debug mode's).

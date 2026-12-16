@@ -50,7 +50,7 @@ def test_gpu_backend_does_not_import_cpu_backend(module):
 def _first_gpu_backend():
     for arch in ["metal", "cuda", "hip", "level_zero"]:
         try:
-            tack.set_default_device(arch)
+            tack.device(arch)       # available? (leaves the default alone)
             return arch
         except (ImportError, RuntimeError, OSError):
             continue

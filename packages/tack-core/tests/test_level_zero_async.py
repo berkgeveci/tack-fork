@@ -17,7 +17,7 @@ import pytest
 import tack
 
 try:
-    tack.set_default_device("level_zero")
+    tack.device("level_zero")      # available? (leaves the default alone)
 except (ImportError, RuntimeError, OSError, AttributeError) as e:
     pytest.skip(f"Level Zero not available: {e}", allow_module_level=True)
 
@@ -27,7 +27,11 @@ from tack.runtime.dispatch import get_backend
 
 @pytest.fixture(autouse=True)
 def _on_level_zero():
+    from tack.runtime import dispatch
+    was = dispatch._current_backend
     tack.set_default_device("level_zero")
+    yield
+    dispatch._current_backend = was
 
 
 def _nothing_queued():

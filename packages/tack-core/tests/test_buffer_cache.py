@@ -55,3 +55,29 @@ def test_clear_frees_everything_held():
     cache.clear()
     assert sorted(freed) == [0x1000, 0x2000] and cache.held == 0
     assert cache.take(256) is None
+
+
+def test_a_buffer_given_back_inside_the_lock_is_kept_after_it():
+    """A garbage collection inside `take` (any allocation may run one) can run an
+    array's ``__del__``, which gives its buffer back on the same thread: that
+    deadlocked on the cache's lock (illyad's HIP quick tier). It is kept once
+    the lock is released instead."""
+    import threading
+
+    cache, freed = _cache(1 << 20)
+    cache.give(0x1000, 256)
+
+    class _Collecting(dict):
+        def get(self, key, default=None):          # a collection, mid-`take`
+            if key == 256 and 0x2000 not in (a for _, a in cache._entries.values()):
+                cache.give(0x2000, 512)
+            return super().get(key, default)
+
+    cache._by_capacity = _Collecting(cache._by_capacity)
+    taken = []
+    worker = threading.Thread(target=lambda: taken.append(cache.take(256)))
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), "take deadlocked"
+    assert taken == [0x1000]
+    assert cache.take(512) == 0x2000 and not freed

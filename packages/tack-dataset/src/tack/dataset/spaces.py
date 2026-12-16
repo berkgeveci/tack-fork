@@ -962,6 +962,10 @@ def _l2_counts(cells, orders, gauss_legendre, counts):
         elif order >= 1:
             if cells.NUM_POINTS == 6:
                 n = (order + 1) * (order + 2) // 2 * (order + 1)       # a wedge
+            elif cells.NUM_POINTS == 5 and order == 2:
+                n = 18                                             # a pyramid, order 2
+            elif cells.NUM_POINTS == 5:
+                n = (order + 1) * (order + 2) * (2 * order + 3) // 6     # a pyramid, Bergot's
             elif cells.NUM_POINTS == cells.DIMENSION + 1 and cells.DIMENSION >= 2:
                 for k in range(cells.DIMENSION):
                     n = n * (order + 1 + k) // (k + 1)
@@ -1411,11 +1415,13 @@ class L2(Space):
                 shape = group.shape
                 if not (bases.tensor_shape(shape) or (
                         (bases.simplex_shape(shape) or bases.wedge_shape(shape))
-                        and fixed.order >= 2)):
+                        and fixed.order >= 2) or _pyramid_order2(fixed, shape)
+                        or _pyramid_high(fixed, shape)):
                     raise NotImplementedError(
                         f"{fixed!r} on {shape.__name__} cells (an order per cell) is not "
                         "supported yet; it is on segments, quads, pixels, hexahedra and "
-                        "voxels, and from order 2 on triangles, tetrahedra and wedges")
+                        "voxels, from order 2 on triangles, tetrahedra and wedges, and on "
+                        "pyramids at order 2 and, equispaced, from order 3")
                 _refuse_simplex_nodes(fixed, shape)
 
     @property

@@ -27,7 +27,7 @@ holds one compiled specialization:
 | `atomic_targets` | atomic parameter indices and their alignments, rechecked against each call's storage |
 | `written_arrays` | `(index, name)` of each array argument the kernel may store to, so a dispatch can refuse read-only storage without walking IR |
 | `has_textures` | whether any argument is a `Texture3D`, so a call without one skips rebinding textures |
-| `dispatch_lock` | serializes dispatches of this variant on CUDA and HIP, whose payload holds the scalar pack buffers |
+| `dispatch_lock` | serializes dispatches of this variant on a GPU backend without a residency lock (`GPUBackend._launch_guard`); CUDA, HIP and Level Zero launch under their backend's residency lock instead |
 
 Variants are produced and looked up only by `resolve_variant()`, the
 single entry point all five backends share. The
@@ -320,11 +320,15 @@ are dictionary reads.
   are correct, so the only cost is a duplicate compile.
 - **Launching a variant** is serialized where a variant owns launch
   state. On CUDA and HIP that is the pack buffers its scalars are written
-  into, and they hold the variant's `dispatch_lock` (a slot of
-  `KernelVariant`) from the pack update until the launch is queued, so
-  dispatches of *different* variants still overlap. Level Zero holds one
-  backend-wide `_launch_lock`, because its command list and kernel
-  argument state are shared by the whole backend. Metal's launches own
+  into, and they hold the backend's residency lock
+  (`runtime/residency.py`) from the pack update until the launch is queued.
+  That lock also keeps an argument from being spilled to host memory
+  between its pointer read and the launch, so it serializes every launch
+  on the device, not only one variant's, for the few microseconds of
+  binding and queueing; taking it in place of the variant's
+  `dispatch_lock` keeps a launch at one lock (2026-12-15, #387). Level Zero's
+  residency lock is its backend-wide `_launch_lock`, because its command
+  list and kernel argument state are shared by the whole backend. Metal's launches own
   their argument buffer and scalars and encode under the backend's batch
   lock. The CPU binds arguments per call and takes no lock, though its
   JIT'd pool runs one fan-out at a time. See

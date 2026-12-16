@@ -434,7 +434,7 @@ The finished `KernelVariant(ir, payload, requires_full_workgroups,
 atomic_targets, written_arrays, has_textures)` is stored under its key. `written_arrays`
 lists the index and name of each array argument the kernel may store to
 (all of them when a store can't be traced), and the variant carries its
-own `dispatch_lock`. If any step raised, nothing is
+own `dispatch_lock` (for backends without a residency lock). If any step raised, nothing is
 stored. The next call retries the variant (and fails the same way) rather
 than finding it cached in a broken state.
 
@@ -459,8 +459,8 @@ backend then takes over:
    its hardware image or private array (`bind_textures`).
 3. On GPU, it writes the scalar values into the cached pack buffers
    (`_update_pack_arrays`) and appends those buffers to the argument list.
-   CUDA and HIP do this and the launch under the variant's
-   `dispatch_lock`, Level Zero under its backend `_launch_lock`; Metal
+   CUDA and HIP do this and the launch under the backend's residency
+   lock, Level Zero under its `_launch_lock` (its residency lock); Metal
    copies the values into a buffer the launch owns.
 4. It launches. The CPU backend chooses between a serial call and its
    thread pool (see [CPU Threading Policy](cpu-threading.md)) and returns

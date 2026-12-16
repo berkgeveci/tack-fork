@@ -38,8 +38,9 @@ switch would leave the arrays made before it was turned on uncounted.
 ``reset_peak(d); start = live(d); f(); peak(d) - start``. Each function takes a
 `tack.Device`, a spec (``"cuda:1"``), a backend, or None for the default
 device. The cut filters' memory plan (``docs/design/plans/cut-filters-memory.md``,
-D1) is why it exists; spilling to host memory under a budget (#387) will read
-it too.
+D1) is why it exists; spilling to host memory (`tack.runtime.residency`, #387)
+moves a spilled array's bytes from ``live`` to ``spilled`` and back, and reads
+the budget kept here.
 """
 
 import contextlib
@@ -55,18 +56,27 @@ _counts = weakref.WeakKeyDictionary()
 # callback costs a third of `weakref.finalize` (0.2 against 0.8 us), and every
 # array pays it.
 _held = {}
+# How many devices have a budget (`residency.set_memory_budget`): while none
+# has, an allocation need not look its device's up.
+budgets = 0
 # Reentrant: a buffer's finalizer can run inside a count's update, when the
 # update's allocation sets off the garbage collector.
 _lock = threading.RLock()
 
 
 class _Count:
-    __slots__ = ("copies", "live", "peak")
+    __slots__ = ("budget", "copies", "live", "over_budget", "peak", "restores", "spilled",
+                 "spills")
 
     def __init__(self):
         self.live = 0
         self.peak = 0
         self.copies = 0         # the part of `live` that copies other devices' arrays
+        self.spilled = 0        # bytes of arrays spilled to host memory (`residency`)
+        self.spills = 0         # spills and restores since the last reset
+        self.restores = 0
+        self.budget = None      # `residency.set_memory_budget`'s bytes, or None
+        self.over_budget = 0    # allocations made past it since the last reset
 
 
 def _count_of(backend):
@@ -81,8 +91,11 @@ def _released(ref):
     # The pop is outside the lock, as `counted`'s insert is: one dict operation,
     # atomic under the GIL, each reference popped once. Free-threaded Python would
     # need both inside it.
-    count, nbytes, copy = _held.pop(ref)
+    count, nbytes, copy, spilled = _held.pop(ref)
     with _lock:
+        if spilled:
+            count.spilled -= nbytes
+            return
         count.live -= nbytes
         if copy:
             count.copies -= nbytes
@@ -93,15 +106,59 @@ def counted(backend, buffer, copy=False):
     it is collected; with ``copy``, to its copies too (a copy of an array whose
     home is another device, `tack.Array.on`)."""
     nbytes = int(buffer.nbytes)
-    count = _count_of(backend)
+    count = _counts.get(backend) or _count_of(backend)
     with _lock:
         count.live += nbytes
         if copy:
             count.copies += nbytes
         if count.live > count.peak:
             count.peak = count.live
-    _held[weakref.ref(buffer, _released)] = (count, nbytes, bool(copy))
+        if count.budget is not None and count.live > count.budget:
+            count.over_budget += 1
+    # [count, bytes, a copy, spilled now]
+    _held[weakref.ref(buffer, _released)] = [count, nbytes, bool(copy), False]
     return buffer
+
+
+def _entry(buffer):
+    # A weak reference compares equal to another of the same live object, so a
+    # new one finds the buffer's entry.
+    return _held.get(weakref.ref(buffer))
+
+
+def spilled(buffer):
+    """``buffer``'s device memory was freed, its values kept in host memory
+    (`tack.runtime.residency`): its bytes leave ``live`` for ``spilled``."""
+    entry = _entry(buffer)
+    if entry is None or entry[3]:
+        return
+    count, nbytes, copy = entry[0], entry[1], entry[2]
+    with _lock:
+        entry[3] = True
+        count.live -= nbytes
+        if copy:
+            count.copies -= nbytes
+        count.spilled += nbytes
+        count.spills += 1
+
+
+def restored(buffer):
+    """``buffer``, spilled, has device memory again."""
+    entry = _entry(buffer)
+    if entry is None or not entry[3]:
+        return
+    count, nbytes, copy = entry[0], entry[1], entry[2]
+    with _lock:
+        entry[3] = False
+        count.spilled -= nbytes
+        count.live += nbytes
+        if copy:
+            count.copies += nbytes
+        if count.live > count.peak:
+            count.peak = count.live
+        if count.budget is not None and count.live > count.budget:
+            count.over_budget += 1
+        count.restores += 1
 
 
 def _backend(device):
@@ -122,10 +179,12 @@ def peak(device=None) -> int:
 
 
 def reset_peak(device=None) -> int:
-    """Make ``device``'s peak what is live now, and return it."""
+    """Make ``device``'s peak what is live now, zero its counts of spills,
+    restores and allocations past its budget, and return the peak."""
     count = _count_of(_backend(device))
     with _lock:
         count.peak = count.live
+        count.spills = count.restores = count.over_budget = 0
         return count.peak
 
 
@@ -151,6 +210,18 @@ class MemoryInfo(NamedTuple):
     integrated : bool
         Whether the device's memory is the host's (Apple silicon, an integrated
         GPU).
+    spilled : int
+        Bytes of the device's arrays spilled to host memory: their device memory
+        freed, their values in host memory until a launch needs them again. Not
+        in ``live``.
+    spills, restores : int
+        Arrays spilled, and restored, since the device was first used or
+        `reset_peak_memory`.
+    budget : int or None
+        The device's budget (`set_memory_budget`), or None.
+    over_budget : int
+        Allocations made past the budget since the last reset, where nothing
+        more could be spilled.
     """
 
     live: int
@@ -160,6 +231,11 @@ class MemoryInfo(NamedTuple):
     device_free: int | None
     device_total: int | None
     integrated: bool
+    spilled: int = 0
+    spills: int = 0
+    restores: int = 0
+    budget: int | None = None
+    over_budget: int = 0
 
 
 def memory_info(device=None) -> MemoryInfo:
@@ -186,6 +262,8 @@ def memory_info(device=None) -> MemoryInfo:
     count = _count_of(backend)
     with _lock:
         live, peak, copies = count.live, count.peak, count.copies
+        spilled, spills, restores = count.spilled, count.spills, count.restores
+        budget, over_budget = count.budget, count.over_budget
     try:
         cached = int(backend.memory_cached())
     except Exception:
@@ -195,11 +273,13 @@ def memory_info(device=None) -> MemoryInfo:
     except Exception:
         free = total = None
     return MemoryInfo(live, peak, copies, cached, free, total,
-                      bool(getattr(backend, "integrated", False)))
+                      bool(getattr(backend, "integrated", False)),
+                      spilled, spills, restores, budget, over_budget)
 
 
 def reset_peak_memory(device=None) -> int:
-    """Makes a device's peak what is live now.
+    """Makes a device's peak what is live now, and zeroes its counts of spills,
+    restores and allocations past its budget.
 
     Parameters
     ----------

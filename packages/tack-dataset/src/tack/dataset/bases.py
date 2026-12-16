@@ -36,7 +36,7 @@ import numpy as np
 from tack.dataset import shapes
 
 __all__ = ["BERNSTEIN", "FAMILIES", "SERENDIPITY", "bernstein", "dof_tables", "entity_nodes", "has_bases",
-           "lattice_ijk", "nodes", "simplex_bernstein", "simplex_lattice", "simplex_shape",
+           "l2_nodes", "lattice_ijk", "nodes", "simplex_bernstein", "simplex_lattice", "simplex_shape",
            "simplex_subdivision", "tensor_shape", "view_index", "view_order", "wedge_bernstein",
            "wedge_lattice", "wedge_shape", "wedge_subdivision", "weights"]
 
@@ -1097,3 +1097,73 @@ def view_index(shape, order, any_order=False):
     if order == 1:
         return np.asarray(dof_tables(shape, 1)[1], np.int32)
     return view_order(shape, order, any_order)
+
+
+#: The 4 nodes of Tack's order-2 pyramid after ``pyramid_points(2)``' 14: each triangle
+#: face's centroid in collapsed coordinates (faces 014, 124, 234, 304; ``Pyramid.quadratic_node``).
+_PYRAMID_FACE_CENTROIDS = np.array([(0.5, 0.0, 1 / 3), (1.0, 0.5, 1 / 3), (0.5, 1.0, 1 / 3),
+                                    (0.0, 0.5, 1 / 3)], np.float64)
+
+
+@functools.cache
+def l2_nodes(shape, order, family="equispaced"):
+    """Gives where an ``L2`` space holds a cell's values, in the order it stores them.
+
+    Order 1 in a closed family is the corners, in corner order. A tensor family
+    (`nodes`) from order 2, or Gauss-Legendre's from order 1, is its lattice, the
+    first axis fastest. Triangles, tetrahedra and wedges have their equispaced
+    lattices. On pyramids, order 2 is VTK's 18 nodes (``Pyramid.quadratic_node``) and
+    order 3 and up `pyramid_nodes`, in Tack's collapsed coordinates.
+
+    Parameters
+    ----------
+    shape : type
+        The cell's shape class, such as ``tack.dataset.shapes.Hexahedron``.
+    order : int
+        The space's order, at least 1.
+    family : str, optional
+        The node family: ``"equispaced"`` (the default), ``"gauss_lobatto"``,
+        ``"gauss_legendre"`` or ``"bernstein"`` (its Greville points, the
+        equispaced ones).
+
+    Returns
+    -------
+    numpy.ndarray
+        The ``(n, d)`` parametric coordinates, f64, read-only.
+
+    Raises
+    ------
+    ValueError
+        If ``order`` is below 1, ``family`` is not an ``L2`` family, or a family
+        other than equispaced is asked for on triangles, tetrahedra, wedges or
+        pyramids above order 1 (or Gauss-Legendre at order 1).
+    """
+    order = int(order)
+    if order < 1:
+        raise ValueError(f"l2_nodes is for orders 1 and up, not {order}")
+    if family not in FAMILIES or family == SERENDIPITY:
+        raise ValueError(f"an L2 family is gauss_lobatto, equispaced, gauss_legendre or "
+                         f"bernstein, not {family!r}")
+    if family == BERNSTEIN:
+        family = "equispaced"                   # its Greville points
+    tensor = tensor_shape(shape)
+    if not tensor and family != "equispaced" and (order > 2 or family == "gauss_legendre"):
+        raise ValueError(f"L2 on {shape.__name__} cells is equispaced, not {family!r}")
+    if shape is shapes.Pyramid and order >= 2:
+        if order == 2:
+            out = np.concatenate([pyramid_points(2), _PYRAMID_FACE_CENTROIDS])
+        else:
+            out = np.array(pyramid_nodes(order)[1])
+    elif tensor and (order >= 2 or family == "gauss_legendre"):
+        x = nodes(family, order)
+        out = x[np.asarray(lattice_ijk(shape, order))]
+    else:
+        out = np.asarray(lattice_ijk(shape, order), np.float64) / order
+        if order == 1:
+            kind, entity, _, _, _ = dof_tables(shape, 1)
+            corner_node = np.empty(shape.NUM_POINTS, np.int64)
+            corner_node[entity[kind == CORNER]] = np.flatnonzero(kind == CORNER)
+            out = out[corner_node]
+    out = np.ascontiguousarray(out, np.float64)
+    out.setflags(write=False)
+    return out

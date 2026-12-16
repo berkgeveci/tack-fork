@@ -793,6 +793,19 @@ def clip(data, by, value=0.0, inside=False, fields=None, subdivision=None, toler
         if steps is not None:
             return clip_structured(data, groups, values, value, invert, marks, hidden, idt,
                                    odt, precision, fields, steps)
+    out, points, sources = _clip_parts(data, groups, values, value, invert, marks, hidden,
+                                       idt, odt, precision)
+    return carry(data, out, points=points, cells=Pieces(sources), fields=fields)
+
+
+def _clip_parts(data, groups, values, value, invert, marks, hidden, idt, odt, precision):
+    """The table clip's output before its fields are carried: ``(topology, points,
+    sources)``, an ``UnstructuredTopology``, the ``Interpolate`` of its points from
+    ``data``'s and each cell's input cell. ``groups`` are ``data``'s cell groups,
+    each with its ``_shape_tables``; the general path, by batches of cells and
+    crossings merged by sorting their edges' keys."""
+    n = data.num_cells
+    num_points = data.num_points
     # Each batch of cells' outputs are counted, the batches' totals scanned, and
     # each batch written from its start, its cells in id order, so the output is
     # what counting every cell gave (the cut filters' memory plan, D3). One shape:
@@ -859,7 +872,6 @@ def clip(data, by, value=0.0, inside=False, fields=None, subdivision=None, toler
     centroid_offsets = tack.empty((n_centroids + 1,), odt)
     centroid_cells = tack.empty((n_centroids,), idt)
     members = tack.empty((n_members,), odt)
-    num_points = data.num_points
     # Marked by every cell keeping the point, so atomically (i32, which every
     # backend's atomics take); scanned into the output's id type.
     used = tack.zeros((num_points + 1,), tack.i32)
@@ -909,4 +921,4 @@ def clip(data, by, value=0.0, inside=False, fields=None, subdivision=None, toler
     out = UnstructuredTopology(types, offsets, connectivity, num_points=count + n_centroids)
     points = Interpolate(ends, weights, averages=(centroid_offsets, members),
                          average_cells=centroid_cells)
-    return carry(data, out, points=points, cells=Pieces(sources), fields=fields)
+    return out, points, sources

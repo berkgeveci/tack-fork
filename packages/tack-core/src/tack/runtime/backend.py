@@ -317,6 +317,11 @@ class Backend:
     #: only copy within one RAM (the device-memory plan's D4).
     integrated = False
 
+    #: Whether the device spills arrays to host memory when it runs out or
+    #: passes a budget (`tack.runtime.residency`): CUDA, HIP and Level Zero,
+    #: unless integrated.
+    spills = False
+
     def memory_cached(self) -> int:
         """Bytes this backend keeps for reuse beyond its live arrays (a cache of
         dropped arrays' buffers, a pool's reserve), for `tack.memory_info`. 0 by

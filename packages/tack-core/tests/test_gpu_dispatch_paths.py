@@ -162,7 +162,9 @@ check("arrays reach the launch",
 # Pack buffers (and Level Zero's command lists) are shared launch state,
 # so another thread must not reach them mid-launch.
 def launch_lock_held(backend):
-    lock = getattr(backend, "_launch_lock", None)
+    # A backend that spills launches under its residency lock (Level Zero's
+    # is its `_launch_lock`); one without, under the variant's lock.
+    lock = getattr(backend, "_residency", None) or getattr(backend, "_launch_lock", None)
     if lock is not None:
         return lock._is_owned()
     return any(v.dispatch_lock.locked()

@@ -125,21 +125,7 @@ def test_f32_arrays_keep_f32_scalar(backend):
     assert result.dtype == np.float32
 
 
-# --- All-backend tests ---
-
-backends = []
-for _b in ["cpu", "metal", "cuda", "hip", "level_zero"]:
-    try:
-        tack.set_default_device(_b)
-        backends.append(_b)
-    except (ImportError, RuntimeError, OSError):
-        pass
-
-
-@pytest.fixture(params=backends)
-def backend(request):
-    tack.set_default_device(request.param)
-    return request.param
+# --- All-backend tests (conftest's ``backend``, which puts back the default it found) ---
 
 
 def test_f32_scalar_matching_both_backends(backend):

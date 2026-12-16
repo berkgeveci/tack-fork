@@ -80,7 +80,25 @@ class GPUBackend(Backend):
             # Textures bind their own snapshot, not the array they came from.
             kernel_args = bind_textures(effective_args)
 
-            with self._launch_guard(variant):
+            # From before the pointers are read until the launch is queued, no
+            # array it binds may be spilled (the residency lock excludes a spill
+            # on another thread); one already spilled is restored, with every
+            # argument pinned (`residency.holding`). On a backend with that lock
+            # it is the launch guard too: held from the scalar writes through
+            # the launch, it keeps any other launch from changing the scalar
+            # packs or the array table in between, as the variant's lock did, so
+            # a launch takes one lock as before. Inline, not a context manager:
+            # an object per launch cost about 2 us on mustafar.
+            lock = self._residency
+            guard = held = None
+            if lock is None:
+                guard = self._launch_guard(variant)
+                guard.__enter__()
+            else:
+                lock.acquire()
+            try:
+                if lock is not None and self._spilled_now:
+                    held = self._pin_arguments(variant, effective_args, kernel_args)
                 if pack_info:
                     from tack.lang.ir_pack_scalars import split_args
                     kept_args = split_args(effective_args, pack_info)
@@ -90,8 +108,24 @@ class GPUBackend(Backend):
                 if table is not None:
                     kernel_args = self._tabled_args(table, kernel_args)
                 self._launch(compiled, kernel_args, loop_end, extents)
+            finally:
+                if held is not None:
+                    held.__exit__(None, None, None)
+                if lock is not None:
+                    lock.release()
+                else:
+                    guard.__exit__(None, None, None)
             if self._must_complete(arrays):
                 self.synchronize()
+
+    def _pin_arguments(self, variant, effective_args, kernel_args):
+        """A launch's arguments pinned and restored (`residency.holding`, entered),
+        told which the launch may store to, when this device has spilled arrays."""
+        from tack.runtime.residency import holding
+        written = {id(_root(effective_args[i]._buffer)) for i, _ in variant.written_arrays}
+        held = holding(self, [a._buffer for a in kernel_args if hasattr(a, "_buffer")], written)
+        held.__enter__()
+        return held
 
     def _build_variant(self, ir_func, effective_args):
         """Pack scalars, annotate, compile. Runs once per variant.
@@ -137,9 +171,10 @@ class GPUBackend(Backend):
 
     def _tabled_args(self, table, kernel_args) -> list:
         """This launch's arguments with the tabled arrays' addresses written to
-        the table, which takes their place after the rest. Under
-        `_launch_guard`, as the scalar packs are written, so no other launch
-        changes the table between the write and the launch that reads it.
+        the table, which takes their place after the rest. Under the
+        residency lock (or `_launch_guard`), as the scalar packs are written, so
+        no other launch changes the table between the write and the launch
+        that reads it.
 
         Only this variant's launches write its table, so addresses equal to
         the last ones written are there already, or will be when this launch
@@ -196,8 +231,8 @@ class GPUBackend(Backend):
         """This launch's packed-scalar buffers, written from its arguments.
 
         By default the variant's own (`_variant_scalar_buffers`), rewritten
-        under `_launch_guard`, so no other launch can change them between
-        the write and the launch that reads them."""
+        under the residency lock (or `_launch_guard`), so no other launch can
+        change them between the write and the launch that reads them."""
         from tack.runtime.kernel_utils import _update_pack_arrays
         _update_pack_arrays(pack_arrays, pack_info, effective_args)
         return pack_arrays
@@ -210,7 +245,9 @@ class GPUBackend(Backend):
         return _no_guard
 
     def _launch_guard(self, variant):
-        """Held from the scalar write through the launch. By default the
+        """Held from the scalar write through the launch, on a backend without a
+        residency lock (Metal; CUDA, HIP and Level Zero hold that lock instead,
+        which excludes every other launch on the backend). By default the
         variant's lock: its scalar buffers are shared by every call
         (unlocked, half of the CUDA dispatches from four threads computed
         with another thread's scalars, `test_concurrent_dispatch.py`)."""
@@ -237,3 +274,13 @@ GPUBackend._texture_image_type = _NoTextureImage
 
 #: For a backend whose launches own their scalars and need no lock.
 _no_guard = contextlib.nullcontext()
+
+# A backend that spills replaces both (`residency.init_residency`): its lock,
+# and how many of its arrays are spilled now.
+GPUBackend._residency = None
+GPUBackend._spilled_now = 0
+
+
+def _root(buffer):
+    """The allocation a buffer views, or the buffer."""
+    return getattr(buffer, "_root", buffer)

@@ -21,6 +21,13 @@ it with ``vtk_to_dataset(orient=True, merge_points=True)`` (timed as
 points with ``vtkStaticCleanUnstructuredGrid`` (``convert``). Both then run the
 same steps on the same fields (pMean and UMean on points, pMean on cells).
 
+``--budget`` gives Tack a device-memory budget (`tack.set_memory_budget`:
+bytes, such as ``8e9``, or a fraction of the free memory, such as ``0.25``), to
+run the sweep with arrays spilled to host memory; the run records
+`tack.memory_info` at its end (its peak, spills and restores), and
+``compare`` prints them and says which steps' outputs differ from the first
+run's.
+
 ``--steps`` takes a comma-separated list of step names (as printed) to run
 alone; ``--warm`` the number of runs after the first, whose median is the
 warm time. Tack is timed through ``tack.sync()``, since GPU backends queue
@@ -114,6 +121,11 @@ def run_tack(grid, records, args):
     # The CPU and Metal convert on the host, as before, then move.
     if tack.device(device).type in DEVICE_TYPES:
         tack.set_default_device(device)
+    if args.budget:
+        text = args.budget
+        limit = float(text) if "." in text and float(text) <= 1 else int(float(text))
+        records["budget"] = tack.set_memory_budget(limit, device)
+        log(f"tack {device}: budget {records['budget'] / 2**30:.2f} GiB")
     t0 = time.perf_counter()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -362,6 +374,18 @@ def compare(paths, which):
             f"{r['steps'][step][which]:>{width}.3f}" if step in r["steps"]
             else f"{'-':>{width}s}" for r in runs))
     print(f"{'peak RSS (GB)':28s}" + "".join(f"{r['peak_rss_gb']:>{width}.1f}" for r in runs))
+    for key, scale in (("peak", 2**30), ("budget", 2**30), ("spills", 1), ("restores", 1),
+                       ("over_budget", 1)):
+        if any((r.get("memory") or {}).get(key) is not None for r in runs):
+            label = f"device {key}" + (" (GiB)" if scale > 1 else "")
+            print(f"{label:28s}" + "".join(
+                f"{r['memory'][key] / scale:>{width}.2f}" if (r.get("memory") or {}).get(key)
+                is not None else f"{'-':>{width}s}" for r in runs))
+    first = runs[0]
+    for name, run in zip(names[1:], runs[1:]):
+        differ = [s for s in first["steps"] if s in run["steps"]
+                  and first["steps"][s]["summary"] != run["steps"][s]["summary"]]
+        print(f"outputs of {name} differing from {names[0]}'s: {', '.join(differ) or 'none'}")
 
 
 def main():
@@ -375,6 +399,8 @@ def main():
     parser.add_argument("--output", help="the JSON file to write")
     parser.add_argument("--steps", help="comma-separated step names to run alone")
     parser.add_argument("--warm", type=int, default=3, help="runs after the first (default 3)")
+    parser.add_argument("--budget", help="tack: a device-memory budget, bytes (8e9) or a "
+                                         "fraction of the free memory (0.25)")
     parser.add_argument("--first", action="store_true",
                         help="compare: first-call times, not warm ones")
     args = parser.parse_args()
@@ -397,6 +423,10 @@ def main():
     records["read"] = time.perf_counter() - t
     records["steps"] = (run_tack if args.system == "tack" else run_vtk)(grid, records, args)
     records["peak_rss_gb"] = _peak_rss_gb()
+    if args.system == "tack":
+        import tack
+        records["memory"] = tack.memory_info(args.device)._asdict()
+        log(f"memory {records['memory']}")
     log(f"peak RSS {records['peak_rss_gb']:.1f} GB")
     if args.output:
         with open(args.output, "w") as f:

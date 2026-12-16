@@ -110,37 +110,10 @@ def _to_vtk_parameters(shape, points):
 
 def _lattice(shape, order):
     """Tack's equispaced nodes of ``shape`` at ``order``, in node order, as its
-    parametric points; at order 1 its corners, in corner order (the order of an
-    order-1 field's values)."""
+    parametric points (``bases.l2_nodes``); at order 1 its corners, in corner order."""
     from tack.dataset import bases
 
-    if shape is shapes.Pyramid and order >= 2:
-        # Order 2 is VTK's 18-node pyramid, from 3 the pyramid's lattice, in collapsed
-        # coordinates (shapes.Pyramid.quadratic_node, bases.pyramid_nodes).
-        if order == 2:
-            return _pyramid_order2_nodes()
-        return np.asarray(bases.pyramid_nodes(order)[1])
-    lattice = np.asarray(bases.lattice_ijk(shape, order), np.float64) / order
-    if order == 1:
-        kind, entity, _, _, _ = bases.dof_tables(shape, 1)
-        corner_node = np.empty(shape.NUM_POINTS, np.int64)
-        corner_node[entity[kind == bases.CORNER]] = np.flatnonzero(kind == bases.CORNER)
-        return lattice[corner_node]
-    return lattice
-
-
-def _pyramid_order2_nodes():
-    """Tack's order-2 pyramid nodes in collapsed coordinates (``Pyramid.quadratic_node``):
-    each the mean of the corners ``_TACK_PYRAMID`` names, the apex at ``(0, 0, 1)``, an
-    apex edge's middle at its base corner's ``(r, s)``."""
-    corners = np.array([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], np.float64)
-    out = []
-    for by in _TACK_PYRAMID:
-        base = [corners[j] for j in by if j < 4]
-        height = sum(1 for j in by if j == 4) / len(by)
-        r, s = (np.mean(base, axis=0)[:2] if base else (0.0, 0.0))
-        out.append((r, s, height))
-    return np.array(out, np.float64)
+    return bases.l2_nodes(shape, order)
 
 
 def evaluate(grid, attribute, cell_type, cells, parameters):

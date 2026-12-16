@@ -95,6 +95,13 @@ algorithms that work on them are in [Algorithms](algorithms.md).
 
 ::: tack.dataset.L2
 
+::: tack.dataset.nodal
+    options: {members: [nodal_modes]}
+
+::: tack.dataset.from_nodal
+
+::: tack.dataset.to_nodal
+
 ::: tack.dataset.Constant
 
 ::: tack.dataset.Values
@@ -106,7 +113,7 @@ algorithms that work on them are in [Algorithms](algorithms.md).
 ::: tack.dataset.HCurl
 
 ::: tack.dataset.bases
-    options: {members: [FAMILIES, BERNSTEIN, nodes, weights, bernstein, dof_tables, tensor_shape]}
+    options: {members: [FAMILIES, BERNSTEIN, nodes, weights, bernstein, dof_tables, tensor_shape, l2_nodes]}
 
 ## Sets, ghost marks and global ids
 

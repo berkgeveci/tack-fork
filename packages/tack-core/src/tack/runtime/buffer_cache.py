@@ -40,6 +40,13 @@ class BufferCache:
         self._entries = OrderedDict()     # token -> (capacity, address), the oldest first
         self._next = 0
         self._lock = threading.Lock()
+        # A buffer given back while this thread holds the lock: a garbage
+        # collection inside `take`, `give` or `clear` (any allocation may run
+        # one) can collect an array whose ``__del__`` gives its buffer back, and
+        # taking the lock again would deadlock (it did, on illyad's HIP quick
+        # tier). Such a buffer waits in `_deferred` until the lock is released.
+        self._inside = threading.local()
+        self._deferred = []
 
     @classmethod
     def capacity(cls, nbytes):
@@ -49,9 +56,21 @@ class BufferCache:
         step = max(1 << (nbytes.bit_length() - 1) >> 2, 1)
         return -(-nbytes // step) * step
 
+    def _locked(self):
+        """The lock, marked held by this thread while it is."""
+        return _Held(self)
+
+    def _give_deferred(self):
+        while self._deferred:
+            try:
+                address, capacity = self._deferred.pop()
+            except IndexError:
+                return
+            self.give(address, capacity)
+
     def take(self, capacity):
         """A held buffer of ``capacity`` bytes, or ``None``."""
-        with self._lock:
+        with self._locked():
             tokens = self._by_capacity.get(capacity)
             if not tokens:
                 return None
@@ -61,9 +80,14 @@ class BufferCache:
 
     def give(self, address, capacity):
         """Keep the buffer at ``address``; past the limit, free the oldest held
-        (one larger than the limit is freed at once)."""
+        (one larger than the limit is freed at once). Given back from inside the
+        cache's own lock on this thread (a ``__del__`` a collection ran there),
+        it is kept once the lock is released."""
+        if getattr(self._inside, "held", False):
+            self._deferred.append((address, capacity))
+            return
         evicted = []
-        with self._lock:
+        with self._locked():
             if capacity > self.limit:
                 evicted.append(address)
             else:
@@ -81,10 +105,33 @@ class BufferCache:
 
     def clear(self):
         """Free every held buffer (an allocation that ran out tries again after)."""
-        with self._lock:
+        with self._locked():
             addresses = [address for _, address in self._entries.values()]
             self._by_capacity.clear()
             self._entries.clear()
             self.held = 0
         for address in addresses:
             self._free(address)
+
+
+class _Held:
+    """`BufferCache._locked`: holds the cache's lock with this thread marked as
+    holding it, and on release keeps the buffers given back meanwhile."""
+
+    __slots__ = ("_cache",)
+
+    def __init__(self, cache):
+        self._cache = cache
+
+    def __enter__(self):
+        cache = self._cache
+        cache._lock.acquire()
+        cache._inside.held = True
+
+    def __exit__(self, *exc):
+        cache = self._cache
+        cache._inside.held = False
+        cache._lock.release()
+        if cache._deferred:
+            cache._give_deferred()
+        return False

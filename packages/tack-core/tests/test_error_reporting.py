@@ -18,7 +18,7 @@ def test_init_missing_backend():
     """Missing backend dependency gives install instructions."""
     # HIP is unlikely to be installed in CI/test environments
     try:
-        tack.set_default_device("hip")
+        tack.device("hip")          # as set_default_device makes it, leaving the default alone
         pytest.skip("HIP is available — can't test missing backend error")
     except RuntimeError as e:
         msg = str(e)

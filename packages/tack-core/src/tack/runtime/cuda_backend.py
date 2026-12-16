@@ -43,6 +43,7 @@ from tack.runtime.kernel_utils import (
 )
 from tack.runtime.nvrtc_version import old_nvrtc_message
 from tack.runtime.reductions import REDUCTION_IDENTITIES, empty_reduction, reduce_numpy
+from tack.runtime.residency import Resident, _ticks, holding, init_residency, resident
 
 _CUDA_SUPPORTED_DTYPES = frozenset({i8, u8, i16, u16, i32, u32, i64, u64, f32, f64})
 from cuda.bindings import driver, nvrtc
@@ -411,8 +412,9 @@ def _read_device_range(device_ptr, numpy_dtype, nbytes, start, count, stream=Non
     return out
 
 
-class CUDABuffer(DeviceBuffer):
-    """Device-resident buffer backed by a CUDA device pointer.
+class _CUDAStorage(DeviceBuffer):
+    """Device-resident buffer backed by a CUDA device pointer (`CUDABuffer`,
+    which adds spilling to host memory).
 
     Data lives on the GPU. Everything that touches it goes through the
     context's stream, in order with the launches: ``from_numpy`` and
@@ -442,6 +444,13 @@ class CUDABuffer(DeviceBuffer):
         # ``allocate_mpi_array``), which cannot export pool memory.
         pools = _has_memory_pools(token.device)
         self._pooled = pools if pooled is None else (pooled and pools)
+        # Not cleared: a new array's contents are unspecified (`tack.empty`);
+        # TACK_FILL_NEW or debug mode fills it (`array._filled_new`).
+        self._device_ptr = self._new_memory()
+
+    def _new_memory(self):
+        """Device memory for this buffer's bytes: its pointer."""
+        token = self._token
         stream = token.queue()
         with _in_context(token):
             # Exportable memory dropped is freed here too, on a device with pools.
@@ -449,18 +458,27 @@ class CUDABuffer(DeviceBuffer):
             # A zero-byte request is rejected; an empty array gets one byte
             # it never reads, as on Level Zero.
             if self._pooled:
-                err, self._device_ptr = driver.cuMemAllocAsync(max(self._nbytes, 1), stream)
+                err, ptr = driver.cuMemAllocAsync(max(self._nbytes, 1), stream)
             else:
-                err, self._device_ptr = driver.cuMemAlloc(max(self._nbytes, 1))
+                err, ptr = driver.cuMemAlloc(max(self._nbytes, 1))
                 if err == driver.CUresult.CUDA_ERROR_OUT_OF_MEMORY and token.dropped:
                     _free_dropped(token, wait=True)
-                    err, self._device_ptr = driver.cuMemAlloc(max(self._nbytes, 1))
+                    err, ptr = driver.cuMemAlloc(max(self._nbytes, 1))
             if (err != driver.CUresult.CUDA_SUCCESS
                     and err == driver.CUresult.CUDA_ERROR_OUT_OF_MEMORY):
                 raise DeviceMemoryError(f"CUDA is out of memory for {self._nbytes} bytes")
             _check(err)
-            # Not cleared: a new array's contents are unspecified (`tack.empty`);
-            # TACK_FILL_NEW or debug mode fills it (`array._filled_new`).
+        return ptr
+
+    def _free_memory(self, ptr):
+        """Free ``ptr`` after the work queued so far, which may still use it:
+        in stream order from the pool, else once the stream is idle."""
+        token = self._token
+        if not getattr(self, "_pooled", _has_memory_pools(token.device)):
+            token.dropped.append(ptr)       # `_free_dropped`
+            return
+        with _in_context(token):
+            driver.cuMemFreeAsync(ptr, token.queue())
 
     @property
     def _stream(self):
@@ -574,18 +592,31 @@ class CUDABuffer(DeviceBuffer):
         token = getattr(self, "_token", None)
         if token is not None and not token.alive:
             return
-        if hasattr(self, '_device_ptr') and getattr(self, '_owned', True):
+        ptr = self._owned_pointer()         # None while spilled: nothing to free
+        if ptr is not None and getattr(self, '_owned', True):
             try:
-                if not getattr(self, "_pooled", _has_memory_pools(token.device)):
-                    token.dropped.append(self._device_ptr)   # `_free_dropped`
-                    return
-                # In stream order: after every launch queued so far, which
-                # may still be using this memory.
-                stream = token.queue()
-                with _in_context(token):
-                    driver.cuMemFreeAsync(self._device_ptr, stream)
+                self._free_memory(ptr)
             except Exception:
                 pass
+
+
+class CUDABuffer(Resident, _CUDAStorage):
+    """Device-resident buffer backed by a CUDA device pointer, which Tack may
+    spill to host memory when the device runs out (`tack.runtime.residency`).
+
+    Data lives on the GPU. Everything that touches it goes through the
+    context's stream, in order with the launches (`_CUDAStorage`).
+    """
+
+    @property
+    def device_ptr(self):
+        # What a launch reads, for every array: a resident root's pointer in
+        # one step, its context checked as `_CUDAStorage.device_ptr` checks it.
+        ptr = self._ptr
+        if ptr is not None and self._token.alive:
+            self._used = next(_ticks)
+            return ptr
+        return _CUDAStorage.device_ptr.fget(self)
 
 
 class ExportableCUDABuffer(DeviceBuffer):
@@ -1041,7 +1072,6 @@ class CUDATextureImage:
         copy_params = driver.CUDA_MEMCPY3D()
         # Source: device pointer, pitched linear memory
         copy_params.srcMemoryType = driver.CUmemorytype.CU_MEMORYTYPE_DEVICE
-        copy_params.srcDevice = array._buffer.device_ptr
         copy_params.srcPitch = W * 4   # bytes per row
         copy_params.srcHeight = H
         # Destination: CUDA array
@@ -1053,7 +1083,8 @@ class CUDATextureImage:
         copy_params.Depth = D
 
         stream = array._buffer._stream
-        with _in_context(self._token):
+        with resident((array._buffer,)), _in_context(self._token):
+            copy_params.srcDevice = array._buffer.device_ptr
             _check(driver.cuMemcpy3DAsync(copy_params, stream))
 
     def __del__(self):
@@ -1194,6 +1225,7 @@ class CUDABackend(GPUBackend):
         }
 
         self._cache = new_kernel_cache()  # Kernel -> {variant_key: CompiledCUDAKernel}
+        init_residency(self)              # spilling to host memory (`residency`)
         # Keep freed memory in the driver's pool rather than returning it to
         # the device at every synchronization: a filter allocates and drops
         # dozens of temporaries, and the pool hands them back out at once.
@@ -1305,6 +1337,27 @@ class CUDABackend(GPUBackend):
             err, free, total = driver.cuMemGetInfo()
         _check(err)
         return int(free), int(total)
+
+    @property
+    def spills(self) -> bool:
+        """Arrays are spilled to host memory when the device runs out, or past a
+        budget: not on an integrated GPU, whose memory is the host's."""
+        return not self.integrated
+
+    def release_memory(self):
+        """Give the memory the device's pool keeps beyond its use back to the
+        device, once the work queued so far is done: an allocation that ran out
+        tries again after this (`residency.allocate`), and a large one can need
+        what the pool keeps in smaller pieces."""
+        if not _has_memory_pools(self.ordinal):
+            return
+        try:
+            self.synchronize()
+            err, pool = driver.cuDeviceGetDefaultMemPool(self._device)
+            _check(err)
+            _check(driver.cuMemPoolTrimTo(pool, 0))
+        except Exception:
+            pass
 
     def memory_cached(self) -> int:
         """What the device's memory pool reserves beyond what it hands out: freed
@@ -1567,18 +1620,21 @@ class CUDABackend(GPUBackend):
         block_dim = 256
         grid_dim = (n + block_dim - 1) // block_dim
 
-        # Dispatch
-        in_ptr = ctypes.c_void_p(int(array._buffer.device_ptr))
-        out_ptr = ctypes.c_void_p(int(out_buf.device_ptr))
-        n_val = ctypes.c_longlong(n)
-        args = (ctypes.c_void_p * 3)()
-        args[0] = ctypes.addressof(in_ptr)
-        args[1] = ctypes.addressof(out_ptr)
-        args[2] = ctypes.addressof(n_val)
+        # Dispatch: the input pinned and resident from its pointer read until
+        # the launch is queued, not through the wait for the result, so other
+        # threads go on launching meanwhile.
+        with holding(self, (array._buffer,)):
+            in_ptr = ctypes.c_void_p(int(array._buffer.device_ptr))
+            out_ptr = ctypes.c_void_p(int(out_buf.device_ptr))
+            n_val = ctypes.c_longlong(n)
+            args = (ctypes.c_void_p * 3)()
+            args[0] = ctypes.addressof(in_ptr)
+            args[1] = ctypes.addressof(out_ptr)
+            args[2] = ctypes.addressof(n_val)
 
-        _check(driver.cuLaunchKernel(
-            func, grid_dim, 1, 1, block_dim, 1, 1,
-            block_dim * 4, self._stream, args, 0))
+            _check(driver.cuLaunchKernel(
+                func, grid_dim, 1, 1, block_dim, 1, 1,
+                block_dim * 4, self._stream, args, 0))
 
         result = out_buf.to_numpy()         # queued after the launch, and waited for
         return float(result[0])

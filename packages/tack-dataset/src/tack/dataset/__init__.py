@@ -145,6 +145,7 @@ from tack.dataset.implicit import (
 )
 from tack.dataset.kinds import Kind
 from tack.dataset.locator import CellLocator, Locations
+from tack.dataset.nodal import from_nodal, to_nodal
 from tack.dataset.octree import OctreeDataSet
 from tack.dataset.partitioned import PartitionedDataSet
 from tack.dataset.point_locator import PointLocator
@@ -266,6 +267,7 @@ __all__ = [
     "finite_differences",
     "flow_quantities",
     "for_each",
+    "from_nodal",
     "generate_global_ids",
     "ghost_cells",
     "ghost_points",
@@ -322,6 +324,7 @@ __all__ = [
     "tetrahedralize",
     "threshold",
     "threshold_points",
+    "to_nodal",
     "transform",
     "triangulate",
     "tubes",

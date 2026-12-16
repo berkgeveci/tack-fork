@@ -817,8 +817,13 @@ def test_variable_order_spaces(backend):
     # on a hexahedron, not on the pyramid.
     np.testing.assert_array_equal(td.L2(data, order=np.array([1, 2, 1])).offsets.numpy(),
                                   [0, 8, 35, 40])
+    # A pyramid of order 2 is VTK's 18 nodes, from 3 Bergot's lattice, equispaced only.
+    np.testing.assert_array_equal(td.L2(data, order=np.array([1, 1, 2])).offsets.numpy(),
+                                  [0, 8, 16, 34])
+    np.testing.assert_array_equal(td.L2(data, order=np.array([1, 1, 3])).offsets.numpy(),
+                                  [0, 8, 16, 46])
     with pytest.raises(NotImplementedError, match="on Pyramid cells"):
-        _ = td.L2(data, order=np.array([1, 1, 2])).size
+        _ = td.L2(data, order=np.array([1, 1, 3]), basis="gauss_lobatto").size
     with pytest.raises(ValueError, match="0 to 15"):
         td.L2(data, order=np.array([1, 16, 1])).cell_keys()
     with pytest.raises(ValueError, match="3 orders, not 2"):

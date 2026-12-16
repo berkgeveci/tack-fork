@@ -379,6 +379,28 @@ whether the device's memory is the host's. Memory from outside
 (`array_from_ptr`, imports without a copy), scalar packs and texture images are
 not counted. `with tack.memory_peak(device) as peak:` gives in `peak.bytes`
 the most the block's arrays held at once above what was live when it began.
+`spilled` is the bytes of the device's arrays spilled to host memory (not in
+`live`); `spills` and `restores` count them since the last reset; `budget` and
+`over_budget` are the device's budget and the allocations made past it.
+
+**Spilling** (`runtime/residency.py`, #387). On CUDA, HIP and Level Zero, unless
+the device is integrated or `TACK_SPILL=0`, an allocation `tack.empty` makes
+that fails is retried after Tack frees the device memory of arrays it is not
+using, keeping their values in host memory: copies `on` made first, then arrays
+whose host copy is current, then the rest, least recently used first. With a
+budget (`tack.set_memory_budget(limit, device)`, bytes or a fraction of the
+driver's free memory), it spills before an allocation would take Tack's arrays
+past it; where nothing more can be spilled, and on devices that do not spill,
+the allocation is made and counted in `over_budget`. A spilled array's host reads
+and writes (`numpy()`, `a[i]`, `copyto`, `fill`, a reduction on the CPU) use its
+host memory and leave it spilled; a launch, a device reduction, a texture upload
+or an export restores it, which may spill others, and keeps the host memory as
+a copy until the next write. Never spilled: memory from outside, memory handed
+out (DLPack, `share()`, which restores a spilled array first), exportable and MPI
+memory, scalar packs and array tables, and the arrays of an operation being
+prepared on any thread. A view follows its array, whose pointer it reads at
+use. One operation's arrays must fit on the device together; if they cannot,
+`DeviceMemoryError` reaches the caller with nothing lost.
 
 ### Reductions
 
@@ -750,10 +772,10 @@ it is queued (see [Host operations](#host-operations)).
   texture extent compiles a new variant. See
   [Specialization and compilation identity](../reference/language-contract.md#specialization-and-compilation-identity).
 - One kernel may be dispatched from several threads concurrently. Each
-  thread's dispatch uses its own arguments. On CUDA and HIP, dispatches of
-  the same compiled variant are serialized by a per-variant lock,
-  `KernelVariant.dispatch_lock`, held from packing the scalars until the
-  launch is queued, so different variants still dispatch concurrently.
+  thread's dispatch uses its own arguments. On CUDA and HIP, dispatches are
+  serialized by the backend's residency lock, held from packing the scalars
+  until the launch is queued, which also keeps their arrays from being
+  spilled meanwhile (`runtime/residency.py`).
   Metal launches own their argument buffer and scalars and are encoded
   one at a time under the backend's batch lock. Level Zero serializes all
   launches, reductions and copies on one backend lock (`_launch_lock`).

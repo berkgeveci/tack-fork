@@ -35,7 +35,7 @@ recommendation, so a review can answer "yes", "no" or "other" per decision.
 | [Finite-difference data](finite-difference-data.md) | [#321](https://github.com/Kitware/tack/issues/321) | Proposed |
 | [Public quadrature](public-quadrature.md) | [#544](https://github.com/Kitware/tack/issues/544) | Proposed |
 | [VTK wrappers of one's own filters](vtk-wrappers-of-ones-own.md) | [#546](https://github.com/Kitware/tack/issues/546) | Proposed |
-| [Clip and isovolume of structured grids by their edges](structured-clip.md) | [#573](https://github.com/Kitware/tack/issues/573) | In progress |
+| [Clip and isovolume of structured grids by their edges](structured-clip.md) | [#573](https://github.com/Kitware/tack/issues/573) | Done |
 | [Mixed cells](mixed-cells.md) | [#307](https://github.com/Kitware/tack/issues/307) | Done |
 | [Crack-free isosurfaces of AMR hierarchies](amr-crack-free-isosurfaces.md) | [#557](https://github.com/Kitware/tack/issues/557) | Proposed |
 | [AMR filters that need neighbours](amr-neighbour-filters.md) | [#580](https://github.com/Kitware/tack/issues/580) | Proposed |

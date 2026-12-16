@@ -1,8 +1,54 @@
 # Clip and isovolume of structured grids by their edges
 
-**Status: in progress.** Issue [#573](https://github.com/Kitware/tack/issues/573), 2026-12-09.
+**Status: done.** Issue [#573](https://github.com/Kitware/tack/issues/573), 2026-12-09.
 
-Steps 2 and 3 are one pull request, by another route than D3 and D4 propose: each point owns four slots (itself, then its crossings along +x, +y and +z), each cell records the slots it uses in a private mask as it writes its pieces, and each point gathers the adjacent masks before a scan numbers its slots. That gives the general path's output in its order, which D2 did not ask for, and takes a box set's boxes as they are, so D6 (`appended` of any shapes) is not needed. Isovolume's first clip takes it (D5); the ternary path is not done.
+Steps 2 and 3 are one pull request, by another route than D3 and D4 propose: each point owns four slots (itself, then its crossings along +x, +y and +z), each cell records the slots it uses in a private mask as it writes its pieces, and each point gathers the adjacent masks before a scan numbers its slots. That gives the general path's output in its order, which D2 did not ask for, and takes a box set's boxes as they are, so D6 (`appended` of any shapes) is not needed. Isovolume's first clip took it (D5), and then the ternary path was done too, as below.
+
+**The ternary isovolume (D5), by another route than a table of three-state
+cases.** A cell's part of the range is one clip's when its corners allow: every
+corner clear below the upper end, and the upper clip keeps the lower one's pieces
+whole; every corner at or above the lower end, and the lower clip keeps the cell
+whole. One structured pass clips each cell at the end its corners say, through
+both ends' tables, and a slot's crossing is at the upper end where both its edge's
+ends are at or above the lower one. Only cells that cross the whole range (or come
+within a millionth's margin of the upper end, or hold a NaN) are clipped twice:
+their lower-end pieces go through the general path at the upper end, and its
+crossings on grid edges become the slots the first pass made there. The output is
+the two clips' cell for cell and bit for bit, in another order. 384³ image, warm,
+on a 16-thread Xeon and its RTX 4060 Ti:
+
+| | clip | isovolume, two clips | one pass |
+|---|---:|---:|---:|
+| CPU, range [-0.3, 0.6] | 1216 ms | 3075 ms | 827 ms |
+| CPU, range [0.1, 0.15] | 921 ms | 2376 ms | 562 ms |
+| CUDA, range [-0.3, 0.6] | 102 ms | 265 ms | 82 ms |
+| CUDA, range [0.1, 0.15] | 88 ms | 197 ms | 56 ms |
+
+Where most cells cross the whole range (a 256³ field of lognormal noise over a
+smooth one, the range from its 90th to its 99th percentile; 5.7M of the first
+pass's 19.5M cells clipped again) the one pass is about the two clips' time: 1229
+against 1293 ms on the CPU, 118 against 136 ms on CUDA.
+
+AMR-Wind's box set (183M cells, `mag_vorticity` projected to the points, read by
+`tack.io.amrex`) on the Xeon, warm, each method in a process of its own with its
+peak resident memory:
+
+| | clip | two clips | one pass |
+|---|---:|---:|---:|
+| CPU, 90th to 99th percentile (65M cells kept) | 4.57 s, 7.6 GB | 9.20 s, 13.2 GB | 3.74 s, 8.7 GB |
+| CPU, 50th to 90th percentile (167M cells kept) | 6.87 s, 14.5 GB | 19.64 s, 35.9 GB | 5.87 s, 17.4 GB |
+| CUDA, 90th to 99th percentile | 0.31 s | 0.62 s | 0.46 s |
+
+Mode-2 cells are written last and their slots numbered apart, so the cells that
+stay are a prefix of the output whose point ids are final: nothing copies or
+renumbers them, and their arrays are the output's, with room left for the second
+stage. The second stage clips a small dataset of mode-2 cells' pieces carried
+from the input, and the second-stage points no row of the input gives (beside a
+lower-end crossing or centroid) take the two clips' values through the final
+carry's `Interpolate.exact`. So the output is carried once, and the peak memory is
+about one output's. A first version, which copied the first pass's output into
+the joined one and carried twice, took 7.08 s and 15.0 GB on the first row and
+12.68 s and 35.0 GB on the second.
 
 The implementation that gathers cell masks was checked on all five levels of
 AMR-Wind’s `plt255900`. Clipping projected `mag_vorticity` at 0.5 produced

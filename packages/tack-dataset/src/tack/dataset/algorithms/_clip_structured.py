@@ -21,13 +21,14 @@ import numpy as np
 import tack
 from tack.algorithms.scan import exclusive_scan
 from tack.dataset import _clip_tables as tables
-from tack.dataset.algorithms._common import _close, _crossing, _first_end
-from tack.dataset.algorithms.clip import _case
+from tack.dataset.algorithms._common import _close, _crossing, _first_end, _table
+from tack.dataset.algorithms._refine import _left_out
+from tack.dataset.algorithms.clip import _case, _near, _span_case
 from tack.dataset.carry import Interpolate, Pieces, carry
 from tack.dataset.topology import UnstructuredTopology
 from tack.runtime.dispatch import get_backend
 
-__all__ = ["clip_structured", "steps_of"]
+__all__ = ["clip_structured", "range_tables", "steps_of", "structured_parts"]
 
 # Whether cut cells are written by a launch of their own: on GPUs (None), or always
 # or never (a test takes the GPUs' way on the CPU).
@@ -244,6 +245,145 @@ def _plane_counts(cells, values, value, invert, data, cases, remap, counts, kept
         counts[e] = _counts_of(cells, case, at, invert, data)
 
 
+# ── A range in one pass (isovolume) ─────────────────────────────────
+
+# How far below the range's upper end a cell's corners must all be, as a fraction
+# of their span below it, for the lower end's clip to be the range's: then no point
+# of its pieces is near enough the upper end for the upper clip to take it as at
+# the value (``clip._AT_VALUE``, a millionth), which would cut the piece there.
+_CLEAR_OF_UPPER = tack.constant(1e-5)
+
+
+@tack.func
+def _range_mode(cells, corner, lo, hi):
+    """Which clip of a range's two gives a cell's part of it, as isovolume's two
+    clips (at ``lo``, then below ``hi``) would, from its corners' values: 0, the
+    lower end's, where every corner is clear below ``hi`` (``_CLEAR_OF_UPPER``), so
+    the upper clip keeps its pieces whole; 1, the upper end's, where every corner is
+    at least ``lo``, so the lower clip keeps the cell whole; 2, both, for the second
+    stage (corners below ``lo`` and above or near ``hi``, or a NaN)."""
+    least = corner[0]
+    most = corner[0]
+    low = 1
+    high = 1
+    for k in range(cells.NUM_POINTS):
+        v = corner[k]
+        if not v >= lo:
+            low = 0
+        if not v <= hi:
+            high = 0
+        least = min(least, v)
+        most = max(most, v)
+    mode = 2
+    if high == 1:
+        margin = (hi - min(least, lo)) * _CLEAR_OF_UPPER
+        # A lower-clip centroid averages up to eight values in the field's
+        # precision. Its rounding error also depends on their magnitude,
+        # particularly for a narrow range far from zero.
+        rounding = _near(max(abs(least), abs(most)))
+        if hi - most > margin + rounding and hi - lo > margin:
+            mode = 0
+    if mode == 2 and low == 1:
+        mode = 1
+    return mode
+
+
+@tack.func
+def _extremes(cells, corner):
+    least = corner[0]
+    most = corner[0]
+    for k in range(1, cells.NUM_POINTS):
+        least = min(least, corner[k])
+        most = max(most, corner[k])
+    return least, most
+
+
+@tack.func
+def _corner_case(cells, corner, value, invert):
+    """clip's ``_cell_case`` from the corners' values, read once already."""
+    full = (1 << cells.NUM_POINTS) - 1
+    below = 1
+    over = 1
+    span = abs(corner[0] - value) * 0
+    least = span
+    for k in range(cells.NUM_POINTS):
+        v = corner[k]
+        if not v < value:
+            below = 0
+        if not v > value:
+            over = 0
+        a = abs(v - value)
+        if a - a == 0:
+            span = max(span, a)
+        least = a if k == 0 else min(least, a)
+    case = 0
+    at = 0
+    if (below == 1 or over == 1) and least > _near(span):
+        if over == 1:
+            case = full
+    else:
+        case, at = _span_case(cells, corner, value, invert, full)
+    return case, at
+
+
+@tack.func
+def _ranged_case(cells, c, e, values, lo, hi, cases, base_hi, remap, marks, hidden):
+    """A cell's mode (``_range_mode``), its clip's ``invert``, its case and its record
+    in both ends' tables end to end (``range_tables``, the upper end's cases from
+    ``base_hi``), its corners read once. A hidden or refined cell is dropped by
+    either clip: mode 0."""
+    full = (1 << cells.NUM_POINTS) - 1
+    mode = 0
+    invert = 0
+    case = 0
+    at = 0
+    if not _left_out(marks, hidden, e):
+        corner = tack.local_array_like(values, 8)
+        for k in range(cells.NUM_POINTS):
+            corner[k] = values[cells.point_id(c, remap[k])]
+        mode = _range_mode(cells, corner, lo, hi)
+        invert = 1 if mode == 1 else 0
+        value = hi if mode == 1 else lo
+        # Most cells lie clear to one side of their end: no corner within _near of
+        # its span, which the extremes tell (modes 0 and 1 have no NaN).
+        least, most = _extremes(cells, corner)
+        if mode != 2 and most < value and value - most > _near(value - least):
+            case = 0
+        elif mode != 2 and least > value and least - value > _near(most - value):
+            case = full
+        else:
+            case, at = _corner_case(cells, corner, value, invert)
+    base = base_hi if mode == 1 else 0
+    record = cases[base + case]
+    if at != 0:
+        snapped = cases[base + (1 << cells.NUM_POINTS) + ((case << cells.NUM_POINTS) | at)]
+        if snapped >= 0:
+            record = snapped
+    return mode, invert, case, record
+
+
+def range_tables(shape_id):
+    """A shape's clip tables of both ends of a range, end to end: ``(data, cases,
+    base)``, the lower end's records and cases (``clip._data``, ``clip._cases``) and
+    then the upper end's (``inside``), whose cases start at ``base`` and point past
+    the lower end's records."""
+    import importlib
+
+    general = importlib.import_module("tack.dataset.algorithms.clip")
+    table, remap = general._TABLE_OF.get(shape_id, (shape_id, None))
+    n = len(remap) if remap else {9: 4, 12: 8}[table]
+    lower = general._data(False)
+
+    def cases():
+        upper = general._cases(True, table, n)
+        return np.concatenate([general._cases(False, table, n),
+                               np.where(upper >= 0, upper + len(lower), -1)])
+
+    data = _table(("clip range data",), lambda: np.concatenate([lower, general._data(True)]))
+    both = _table(("clip range cases", table), cases)
+    return data, both, len(general._cases(False, table, n))
+
+
 @tack.kernel
 def _cut_bins(cells, cut, base, count, counts, keys):
     # Each listed cut cell's kind of work: the cells it makes (up to 7), and 8 more
@@ -366,10 +506,58 @@ def _slot_points(grid, where, flags, starts, values, value, ends, weights):
                 r += 1
 
 
+@tack.kernel
+def _ranged_slot_points(grid, where, flags, starts, values, lo, hi, lo_cut, ends, weights):
+    # _slot_points of a range: a crossing is at the upper end where both its edge's
+    # ends are at least the lower (only an upper-end clip cuts such an edge), else
+    # at the lower. ``lo_cut`` is ``lo`` in the values' precision, as the cell pass
+    # (`_range_mode`, in a kernel with no array of positions) compares it: here the
+    # positions may be f64, which would make ``lo`` f64 and put a point at exactly
+    # f32(lo) below it. The weights keep ``lo``, as the clips' do.
+    for p in grid:
+        g = grid.grids[p[2] // grid.nz]
+        k = p[2] % grid.nz
+        i = p[0]
+        j = p[1]
+        a = grid.point_start[g] + i + grid.nx * (j + grid.ny * k)
+        r = starts[a]
+        mask = tack.i32(flags[a])
+        if mask & 1:
+            ends[r] = [a, a]
+            weights[r] = 0.0
+            r += 1
+        for axis in range(3):
+            if mask & (2 << axis):
+                di = 1 if axis == 0 else 0
+                dj = 1 if axis == 1 else 0
+                dk = 1 if axis == 2 else 0
+                b = a + di + grid.nx * (dj + grid.ny * dk)
+                xa = where.at(g, i, j, k, a)
+                xb = where.at(g, i + di, j + dj, k + dk, b)
+                first = a
+                last = b
+                if not _first_end(xa, xb, a, b):
+                    first = b
+                    last = a
+                ends[r] = [first, last]
+                upper = values[a] >= lo_cut and values[b] >= lo_cut
+                weights[r] = _crossing(hi if upper else lo, values[first], values[last])
+                r += 1
+
+
 def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt, precision,
                     fields, steps):
     """``clip``'s general path's output (its cells, points, ends and weights, in its
     order), its new points numbered by their edges' slots (the module's docstring)."""
+    out, points, sources = structured_parts(data, groups, values, value, invert, marks, hidden,
+                                            idt, odt, precision, steps)
+    return carry(data, out, points=points, cells=Pieces(sources), fields=fields)
+
+
+def structured_parts(data, groups, values, value, invert, marks, hidden, idt, odt, precision,
+                     steps):
+    """``clip_structured``'s output before its fields are carried: ``(topology,
+    points, sources)``."""
     import importlib
 
     general = importlib.import_module("tack.dataset.algorithms.clip")
@@ -442,11 +630,10 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
                          batch_starts, local, types, offsets, connectivity, sources,
                          centroid_offsets, centroid_cells, members, n_centroids, split)
         if split and cuts[k]:
-            _cut_emit(group.view(), cut, int(bases[k]), int(cuts[k]),
-                      orders.get(k, unordered), int(k in orders), kept_case, kept_record,
-                      invert, table, whole_type, batch, batch_starts, local, types, offsets,
-                      connectivity, sources, centroid_offsets, centroid_cells, members,
-                      n_centroids)
+            _cut_emit(group.view(), cut, int(bases[k]), int(cuts[k]), orders.get(k, unordered),
+                      int(k in orders), kept_case, kept_record, invert, table, whole_type, batch,
+                      batch_starts, local, types, offsets, connectivity, sources,
+                      centroid_offsets, centroid_cells, members, n_centroids)
     del batch_starts, local, kept_case, cut, orders
     _close(offsets, n_cells, n_conn)
     _close(centroid_offsets, n_centroids, n_members)
@@ -471,12 +658,11 @@ def clip_structured(data, groups, values, value, invert, marks, hidden, idt, odt
     weights = tack.empty((count,), precision)
     if count:
         for grid in grids:
-            _slot_points(grid, steps, flags, starts, values, float(value), ends,
-                         weights)
+            _slot_points(grid, steps, flags, starts, values, float(value), ends, weights)
     del flags, starts
     if n_conn:
         general._centroid_entries(connectivity, count)
     out = UnstructuredTopology(types, offsets, connectivity, num_points=count + n_centroids)
     points = Interpolate(ends, weights, averages=(centroid_offsets, members),
                          average_cells=centroid_cells)
-    return carry(data, out, points=points, cells=Pieces(sources), fields=fields)
+    return out, points, sources

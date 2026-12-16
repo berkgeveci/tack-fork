@@ -1,6 +1,6 @@
 # Device memory: copies on other devices, accounting and spilling
 
-**Status: proposed.** Issues [#469](https://github.com/Kitware/tack/issues/469)
+**Status: steps 1-6 done, step 7 under way** ([Progress](#progress)). Issues [#469](https://github.com/Kitware/tack/issues/469)
 and [#387](https://github.com/Kitware/tack/issues/387), 2026-12-05. This plan
 replaces the wiki's
 [Device memory plan](https://github.com/Kitware/tack/wiki/Device-memory-plan)
@@ -519,6 +519,96 @@ Jeff's review of this page, on #511:
    device (GB10 or MI300A) with spilling off.
 
 Steps 1 and 2 are independent. Step 3 needs 2. Step 5 needs 2 and 4.
+
+## Progress
+
+- **Steps 1-3** merged in #611 (2026-12-14): `tack.memory_info`,
+  `memory_peak`, `reset_peak_memory`, `Array.on`, `tack.run_on`, and #451's CPU
+  tail on Metal.
+- **Steps 4-6** (2026-12-15, #387): `runtime/residency.py`. CUDA's, HIP's and
+  Level Zero's buffers are `Resident` subclasses of their storage classes
+  (`CUDABuffer(Resident, _CUDAStorage)`), which supply `_new_memory` and
+  `_free_memory`; `_device_ptr` is a property that restores a spilled root, and
+  a view's is its root's pointer plus its offset (D5). Each backend has one
+  reentrant residency lock (Level Zero's `_launch_lock`), held by
+  `GPUBackend.execute` from before the pointers are read until the launch is
+  queued (`residency.Launching`), by device reductions and texture uploads
+  (`holding`), and by every host access only long enough to pin (D6).
+  `lang.array._allocate` makes room through `residency.allocate`: the budget
+  first, then on failure the old collection and retry, then spilling (D7, D8).
+  `memory_info` gained `spilled`, `spills`, `restores`, `budget` and
+  `over_budget` (D9). Differences from the decisions above:
+  - **CUDA and HIP launch under the residency lock alone** (D6 had them
+    gain it beside the variant's `dispatch_lock`): two locks, an object per
+    launch for the guard and two chained pointer properties cost 4.5 µs a
+    warm CUDA launch on mustafar (37 to 42 µs). With the residency lock as
+    the launch guard, the guard inline in `GPUBackend.execute` and a
+    resident root's pointer one attribute read, warm launches measured as
+    main's (37-38 µs with one array, 45-46 with six), and Tack's own
+    dispatch, the driver call stubbed, 0.4-0.8 µs over main's 19-26 µs.
+    Launches of different variants from different threads now wait for
+    each other's binding and queueing.
+  - **Copies are spilled, not dropped** (D7's first class): they go first, and
+    being read-only, their host copy stays current, so after the first spill
+    they cost no copy again.
+  - **A launch's stores are counted before it restores its arguments**, so a
+    root restored for an argument the launch may store to gets no current host
+    copy (`holding`'s `written`); otherwise spilling it again kept the values
+    from before the launch.
+  - **No debug check (D10)**: a pointer is read through `_device_ptr` at each
+    use and never kept, so a launch cannot bind a spilled one.
+  - **CUDA's `release_memory` trims the pool** (`cuMemPoolTrimTo`), which the
+    retry after spilling needs, since the pool keeps what is freed.
+  - Tests: `test_spilling.py`, on a stand-in device (a CPU backend whose
+    "device memory" is NumPy arrays under a capacity, so running out is tested
+    anywhere) and on each CUDA, HIP and Level Zero device present, which the
+    budget makes spill.
+- **Step 7** (2026-12-15):
+  - **AhmedML's sweep on CUDA** (`benchmarks/vtk_compare/ahmed_sweep.py
+    --budget`, the RTX 4060 Ti's 16 GB, mustafar). Without a budget every
+    step completes, Tack's arrays peaking at the whole GPU (14.9 GiB; 142
+    spills, 61 restores, tetrahedralize's 140M tetrahedra among them). Under
+    a 6 GiB budget the outputs of every step equal those without, the peak is
+    8.0 GiB (963 spills, 781 restores; 33 allocations past the budget, where
+    one operation's arrays needed more).
+  - **AhmedML's sweep on HIP and Level Zero** (illyad's MI210, headroom's GPU
+    Max 1100, both 64 GB). Without a budget Tack's arrays peak at 26.3 GiB and
+    nothing spills; under 6 GB (5.6 GiB) every step's output equals the
+    unbudgeted run's, the peak is 8.0 GiB, with 705 spills and 576 restores
+    on HIP and 714 and 576 on Level Zero (24 allocations past the budget
+    each), and the host holds the spilled arrays (27 GB peak, from 6).
+  - **The ONERA M6** (DLR's, 15.5M points and 46.9M cells, as one VTU) on
+    mustafar's 16 GB GPU through 17 steps (conversion, gradients, slice,
+    contour, clip, threshold, edges, tetrahedralize, locator, probe, 200
+    streamlines). Without a budget every step completes, peaking at 14.8 GiB
+    (4 spills); under a 6 GB budget every output is the same, peaking at 6.6
+    GiB (92 spills, 37 restores). On main, extract edges runs out of memory
+    (1.4 GB asked for with 4.4 GiB live and 9.4 GB kept in CUDA's pool, which
+    main's retry does not trim); the other steps agree.
+  - **A real out-of-memory on CUDA**, no budget: eleven 2 GiB arrays (22 GiB)
+    on the 16 GB GPU, made in 4.7 s with 8 GiB spilled, then each doubled by a
+    launch (15 spills, 11 restores, 25.9 s); every value right.
+  - **The quick tier with each GPU as the default device**: CUDA (mustafar),
+    HIP (illyad's MI210) and Level Zero (headroom's GPU Max 1100) fail only
+    tests that fail on main in the same environment (581, 583 and 586, which
+    the machines' venvs and GPU defaults cause).
+  - **A deadlock on main** turned up on HIP: a garbage collection inside the
+    buffer cache's lock collected an array whose buffer went back to the
+    cache on the same thread (`BufferCache`, now deferring such a buffer).
+  - **Metal, the integrated case** (yavin's M1 Max, 64 GB shared): reported
+    `integrated`, nothing spilled, and under an 8 MiB budget every allocation
+    made and three counted past it; Metal's and the touched modules' tests
+    (275) pass.
+  - **jura's RTX 6000 Ada (47.5 GiB)**:
+    - AhmedML under an 8 GB budget: every output unchanged; device peak 26.3 to 8.0 GiB, 604 spills and 464 restores, host RSS 6.2 to 24.4 GB.
+    - The M6: equal with and without a budget and on main (16.4 GiB without; 7.5 GiB and 75 spills under it).
+    - No budget: 62 GiB of arrays on the card, all right.
+    - Warm launches equal main's; Tack's dispatch 0.25-0.45 µs above it.
+    - The quick tier fails only main's tests.
+    - A restore of 2 GiB took about 2.4 s, against about 1 s that the measured copy speeds (H2D 4.6-5.9 GiB/s, D2H 3.0-4.6) would give. Half the time goes elsewhere, not traced; a fresh host buffer per spill is one suspect.
+  - Not yet: an integrated CUDA GPU, the DGX Spark's GB10
+    ([#671](https://github.com/Kitware/tack/issues/671)), and the H100 on illyad,
+    which needs a reset (MIG mode "GPU requires reset").
 
 ## Related
 

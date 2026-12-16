@@ -11,11 +11,15 @@ import tack
 
 @pytest.fixture(autouse=True)
 def level_zero_backend():
-    """Initialize the Level Zero backend for all tests in this module."""
+    """Initialize the Level Zero backend for all tests in this module, then put back the default it found."""
+    from tack.runtime import dispatch
+    was = dispatch._current_backend
     try:
         tack.set_default_device("level_zero")
     except (ImportError, RuntimeError) as e:
         pytest.skip(f"Level Zero not available: {e}")
+    yield
+    dispatch._current_backend = was
 
 
 def test_host_element_reads_copy_one_element():

@@ -24,7 +24,10 @@ dependencies = [
 
 [project.optional-dependencies]
 cpu = [
-    "llvmlite",
+    # Below 0.48, the first built on LLVM 22: LLVM 22.1 aborts in the loop
+    # vectorizer on recent x86 models and miscompiles gathers, and avoiding one
+    # by choosing another target meets a third (docs/design/vendor-workarounds.md).
+    "llvmlite<0.48",
 ]
 cuda = [
     "cuda-python>=13.2.0",

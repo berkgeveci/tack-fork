@@ -341,6 +341,22 @@ serendipity.
 **VTK's cell grids** (`interop/vtk/_cellgrid.py`) copy order-1 attributes and
 resample other bases through VTK's own evaluator at Tack's nodes.
 
+**Values at a producer's own nodes** (`dataset/nodal.py`). A DG solver keeps each
+cell's values at nodes of its choosing, such as Gauss points or a quadrature rule
+on simplices. Those values form a nodal basis of a space Tack already has: `Q_p`
+on tensor shapes, `P_p` on simplices, their product on wedges, Bergot's space on
+pyramids. `from_nodal` therefore converts exactly, with one matrix per (shape,
+order) mapping the producer's nodes to Tack's (`bases.l2_nodes`), and `to_nodal`
+inverts it. The matrices come from orthogonal modes (`nodal_modes`: Legendre,
+Dubiner, Bergot with its Jacobi weights), with the Vandermonde's columns scaled
+before the solve. Monomials reached a condition number of 3e5 on an order-5
+tetrahedron, against 113 for the worst mode set (equispaced hexahedra of order
+5). Where the producer's nodes are Tack's in another order, the conversion is a
+reordering. Gauss-Legendre hexahedra in Tack's order keep the producer's array.
+An order-2 pyramid is the exception: the producer's space has 14 functions, and
+Tack stores the field in VTK's 18-node space, which contains them. The
+conversion runs on the host when the data is read, about 0.3 s for 17M values.
+
 ## Measurements
 
 **Accuracy of the level.** A sphere's order-3 contour, with crossings on the
@@ -400,5 +416,10 @@ type.
   pyramids, modal bases and an order per axis are left out; data in them is
   resampled or refused. `HDiv` and `HCurl` are separate spaces
   (`vector_spaces.py`) and do not go through these cuts.
+- **A native nodal basis.** An `L2` space that kept a producer's nodes would
+  read the solver's array without `from_nodal`'s conversion. It would need
+  views evaluating an arbitrary nodal basis on the device, and every filter
+  that reads node tables to take it. The host conversion costs one pass at
+  read time; it stays until that pass matters.
 - **A closed surface smaller than a sub-cell** can be missed, as in VTK and
   ParaView. A sub-cell's own bound could flag it; nothing does yet.

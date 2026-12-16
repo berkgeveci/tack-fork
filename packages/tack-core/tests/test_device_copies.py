@@ -147,10 +147,13 @@ def test_vector_matrix_and_soa_arrays_keep_their_elements(cpu, other):
 def test_to_device_copies_a_current_copy_on_the_device(cpu, other, monkeypatch):
     a = tack.array(np.arange(6, dtype=np.float32))
     a.on(other)
+    # Host reads of a's values, the path to_device takes without a current copy
+    # (a CPU array's _host_values reads its memory without to_numpy). Only a's:
+    # in debug mode every launch also reads its errors array.
     reads = []
-    real = type(a._buffer).to_numpy
-    monkeypatch.setattr(type(a._buffer), "to_numpy",
-                        lambda self: (reads.append(1), real(self))[1])
+    real = type(a)._host_values
+    monkeypatch.setattr(type(a), "_host_values",
+                        lambda self: (self._buffer is a._buffer and reads.append(1), real(self))[1])
     moved = a.to_device(other)
     assert moved._writable and moved.device == other and not reads
     assert np.array_equal(moved.numpy(), np.arange(6))

@@ -16,7 +16,7 @@ import pytest
 import tack
 
 try:
-    tack.set_default_device("hip")
+    tack.device("hip")      # available? (leaves the default alone)
 except RuntimeError as e:
     pytest.skip(f"HIP not available: {e}", allow_module_level=True)
 
@@ -26,7 +26,11 @@ from tack.runtime.dispatch import get_backend
 
 @pytest.fixture(autouse=True)
 def _on_hip():
+    from tack.runtime import dispatch
+    was = dispatch._current_backend
     tack.set_default_device("hip")
+    yield
+    dispatch._current_backend = was
 
 
 @tack.kernel

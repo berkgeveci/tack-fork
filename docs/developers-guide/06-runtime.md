@@ -98,9 +98,10 @@ find or build a specialization. A call first tries the dispatch fast path
    backends refuse a range past their launch limit (`check_launch_size`).
    Replace each `Texture3D` with the storage it owns (`bind_textures`),
    bind arguments (updating any scalar pack buffers), and launch. GPU
-   backends do the last two under a lock: the variant's `dispatch_lock` on
-   CUDA and HIP, the backend's `_batch_lock` on Metal and `_launch_lock`
-   on Level Zero. The CPU pool's run is a transaction under `CPool._txn`.
+   backends do the last two under a lock: the backend's residency lock on
+   CUDA and HIP (`runtime/residency.py`, which also keeps the arguments from
+   being spilled meanwhile), the backend's `_batch_lock` on Metal and
+   `_launch_lock` (its residency lock) on Level Zero. The CPU pool's run is a transaction under `CPool._txn`.
 
 ### The dispatch fast path
 

@@ -13,11 +13,15 @@ pytestmark = pytest.mark.quick      # the inner-loop set; see CLAUDE.md, Tests
 
 @pytest.fixture(autouse=True)
 def cuda_backend():
-    """Initialize CUDA backend for all tests in this module."""
+    """Initialize CUDA backend for all tests in this module, then put back the default it found."""
+    from tack.runtime import dispatch
+    was = dispatch._current_backend
     try:
         tack.set_default_device("cuda")
     except (ImportError, RuntimeError) as e:
         pytest.skip(f"CUDA not available: {e}")
+    yield
+    dispatch._current_backend = was
 
 
 def _skip_without_exportable_memory():

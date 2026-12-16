@@ -33,11 +33,14 @@ EMPTY = '#include <hip/hip_runtime.h>\nextern "C" __global__ void empty() {}\n'
 
 @pytest.fixture
 def hip_device():
+    """The HIP backend as the default device, and the default put back after."""
+    was = dispatch._current_backend
     try:
         tack.set_default_device("hip")
     except (ImportError, RuntimeError) as e:
         pytest.skip(f"HIP not available: {e}")
-    return dispatch.get_backend()
+    yield dispatch.get_backend()
+    dispatch._current_backend = was
 
 
 @functools.cache

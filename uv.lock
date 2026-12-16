@@ -1836,7 +1836,7 @@ warp = [
 requires-dist = [
     { name = "cuda-python", marker = "extra == 'cuda'", specifier = ">=13.2.0" },
     { name = "hip-python", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'hip'", specifier = ">=7.0" },
-    { name = "llvmlite", marker = "extra == 'cpu'" },
+    { name = "llvmlite", marker = "extra == 'cpu'", specifier = "<0.48" },
     { name = "mpi4py", marker = "extra == 'mpi'", specifier = ">=4.0" },
     { name = "numpy" },
     { name = "pyobjc-framework-metal", marker = "extra == 'metal'" },

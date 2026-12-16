@@ -11,7 +11,9 @@ from tack.dataset.algorithms._common import _field, _in_unit_of
 from tack.dataset.algorithms._refine import _masks
 from tack.dataset.algorithms.clip import clip
 from tack.dataset.algorithms.implicit_values import implicit_values
+from tack.dataset.carry import selected
 from tack.dataset.dataset import DataSet, Field
+from tack.dataset.spaces import H1, Values
 from tack.runtime.dispatch import on_inputs_device
 
 __all__ = ['isovolume']
@@ -19,6 +21,9 @@ __all__ = ['isovolume']
 #: The name the range's field takes in a dataset that does not hold it (an
 #: implicit function's values, or a field given as a ``Field`` of another name).
 _RANGE = "__tack_isovolume__"
+
+#: False clips twice on structured grids too (a test compares the two).
+_ONE_PASS = True
 
 
 @on_inputs_device
@@ -141,10 +146,19 @@ def isovolume(data, by, lower, upper, fields=None, subdivision=None, tolerance=N
     # object, joins as a second copy under _RANGE, which costs a reference, not a copy,
     # and leaves with the clips; comparing values to find it would cost a pass over them.
     name = next((k for k, f in data.fields.items() if f is field), None)
-    kept = fields
+    kept = None if fields is None else selected(data, fields)
+    # A clip drops integer point labels when it interpolates. Keep a private
+    # floating copy of an integer range scalar for clipping the second end.
+    point_data = isinstance(field.space, H1) or (isinstance(field.space, Values)
+                                                and field.space.on == "points")
+    if point_data and arrays.dtype_of(field.values) not in (tack.f32, tack.f64):
+        field = Field(field.space, arrays.Cast(field.values, tack.f32), unit=field.unit)
+        name = None
     if name is None:
         # The range's field joins the dataset for the clips, and leaves with them.
         name = _RANGE
+        while data.fields.named(name):
+            name += "_"
         if fields is None:
             kept = list(data.fields)
         data = DataSet(data.topology, data.geometry, fields={**data.fields, name: field},
@@ -154,8 +168,17 @@ def isovolume(data, by, lower, upper, fields=None, subdivision=None, tolerance=N
     refines = not polyhedral and (subdivides(data, field) or tolerance is not None
                                   or (subdivision is not None and subdivision > 1))
     if not refines:
+        if _ONE_PASS:
+            # Hexahedra or quads numbered along the axes: both clips in one pass
+            # (_isovolume_structured), the same cells and points.
+            from tack.dataset.algorithms._isovolume_structured import isovolume_structured
+
+            joined = isovolume_structured(data, name, lower, upper, with_range, kept)
+            if joined is not None:
+                return joined
         first = clip(data, name, lower, False, with_range)
-        return clip(first, name, upper, True, kept)
+        remaining = None if kept is None else [k for k in kept if k in first.fields]
+        return clip(first, name, upper, True, remaining)
     if _masks(data)[1]:
         data = visible(data)
     field = data.fields[name]

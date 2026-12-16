@@ -92,6 +92,7 @@ from tack.runtime.dispatch import (
     sync_async,
 )
 from tack.runtime.memory_stats import MemoryInfo, memory_info, memory_peak, reset_peak_memory
+from tack.runtime.residency import set_memory_budget
 
 
 # Shared memory, barrier, thread_id — only usable inside @tack.kernel
@@ -587,6 +588,7 @@ __all__ = [
     "set_debug",
     "set_default_device",
     "set_default_float",
+    "set_memory_budget",
     "shared",
     "shared_like",
     "soa",

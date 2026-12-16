@@ -157,6 +157,17 @@ write, it raises. New arrays inside the block are made on `d`.
 `tack.memory_info(d)` reports what Tack's arrays, copies and caches hold there,
 and `with tack.memory_peak(d) as peak:` measures a block's peak.
 
+When a CUDA, HIP or Level Zero GPU runs out of memory, Tack moves the arrays it
+used least recently to host memory and frees their device memory, rather than
+failing the allocation; a launch that uses one moves it back.
+`tack.set_memory_budget(8 << 30, d)` (or `0.5`, half the free memory) has it do
+that before its arrays pass 8 GB, leaving the rest of the GPU to other
+libraries. A budget never fails an allocation the device has room for: where
+nothing more can be moved, and on devices that do not spill (the CPU, Apple
+silicon, an integrated GPU), the allocation is made and counted in
+`tack.memory_info(d).over_budget`. `spilled`, `spills` and `restores` there show
+how much moved. `TACK_SPILL=0` turns spilling off.
+
 ## Use several GPUs
 
 On a machine with several GPUs of one kind, `tack.device_count("cuda")` says
