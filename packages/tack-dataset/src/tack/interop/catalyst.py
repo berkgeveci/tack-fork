@@ -84,6 +84,15 @@ class FidesChannelReader(VTKPythonAlgorithmBase):
             self._channel = name
             self.Modified()
 
+    def RequestInformation(self, request, inInfo, outInfo):
+        # In situ every rank reads its own channel: each piece is that rank's data. A
+        # source that does not say it handles pieces runs on piece 0 alone, and the
+        # other ranks get an empty output.
+        from vtkmodules.vtkCommonExecutionModel import vtkAlgorithm
+
+        outInfo.GetInformationObject(0).Set(vtkAlgorithm.CAN_HANDLE_PIECE_REQUEST(), 1)
+        return 1
+
     def RequestDataObject(self, request, inInfo, outInfo):
         from tack.interop.vtk.mesh_data import vtkTackMeshData
 
