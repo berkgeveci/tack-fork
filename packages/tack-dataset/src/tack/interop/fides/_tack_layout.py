@@ -13,7 +13,8 @@ are. Point-held values (``H1``, ``points``) are one array; cell-held values
 (``cell_block_values``).
 
 What is copied: cells' ghost marks and global ids when there are several entries
-(Tack keeps one array over the cells), an order per cell, an ``H1`` dof table when
+(Tack keeps one array over the cells), the points' when they are not ``u8`` and
+``i64`` or are a descriptor, an order per cell, an ``H1`` dof table when
 there are several entries, and a nodal field's values where ``from_nodal``
 converts them."""
 
@@ -150,6 +151,19 @@ def _per_cell(entries, cells, key):
                                       for p, (_, n) in zip(parts, cells, strict=True)]))
 
 
+def _per_point(geometry, key, kind):
+    """The geometry's ``key`` (its points' ghost marks or global ids), one per point:
+    the IR's memory where it is a leaf of ``kind``, else its values (computed for a
+    descriptor, converted by ``Ghosts`` and ``GlobalIds``), or ``None``."""
+    if not geometry.has(key):
+        return None
+    if not arrays.is_descriptor(geometry, key):
+        values = geometry.array(key)
+        if values.dtype is kind:
+            return values
+    return arrays.host(geometry, key)
+
+
 def to_dataset(tree, dtype):
     """One partition of the tack layout as a Tack ``DataSet``."""
     from tack.dataset import DataSet
@@ -176,11 +190,13 @@ def to_dataset(tree, dtype):
     data = DataSet(topology, positions, dtype=dtype or tack.arrays.dtype_of(positions))
 
     ghosts = _per_cell(entries, cells, "ghosts")
-    if ghosts is not None:
-        data.ghosts = hidden_by_points(topology, Ghosts(cells=ghosts))
+    point_ghosts = _per_point(geometry, "ghosts", tack.u8)
+    if ghosts is not None or point_ghosts is not None:
+        data.ghosts = hidden_by_points(topology, Ghosts(cells=ghosts, points=point_ghosts))
     ids = _per_cell(entries, cells, "global_ids")
-    if ids is not None:
-        data.global_ids = GlobalIds(cells=ids)
+    point_ids = _per_point(geometry, "global_ids", tack.i64)
+    if ids is not None or point_ids is not None:
+        data.global_ids = GlobalIds(cells=ids, points=point_ids)
     if curved:
         data.geometry = _field(data, geometry, cells, dtype, "the geometry")
     for field in tree.children("fields"):

@@ -139,6 +139,41 @@ def test_mixed_cells():
     assert data.fields["t"].unit is not None
 
 
+def test_point_and_cell_ghosts_and_global_ids():
+    """The geometry's ghosts and global ids are the points'; a cell entry's its cells'.
+    A hidden point hides the cells it is a corner of."""
+    d = _Data()
+    points = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0.5, 0.5, 1]], float)
+    d.variable("points", points)
+    d.variable("types", np.array([10, 10], np.uint8))
+    d.variable("offsets", np.array([0, 4, 8], np.int64))
+    d.variable("conn", np.array([0, 1, 2, 4, 0, 2, 3, 4], np.int64))
+    d.variable("point_ghosts", np.array([0, 0, 0, 1, 0], np.uint8))      # point 3 a duplicate
+    d.variable("point_ids", np.arange(5, dtype=np.int32) + 10)          # i32: converted
+    d.variable("cell_ids", np.array([7, 8], np.int64))
+    body = {
+        "geometry": {"space": H1, "values": "points", "ghosts": "point_ghosts",
+                     "global_ids": "point_ids"},
+        "cells": [{"shape": "mixed", "cell_types": "types", "offsets": "offsets",
+                   "connectivity": "conn", "global_ids": "cell_ids"}],
+        "fields": [],
+    }
+    data = _read(body, d)[0]
+    np.testing.assert_array_equal(_host(data.ghosts.points), [0, 0, 0, 1, 0])
+    assert data.ghosts.cells is None
+    assert data.ghosts.points._buffer.address == d.arrays["point_ghosts"][0].ctypes.data
+    np.testing.assert_array_equal(_host(data.global_ids.points), np.arange(5) + 10)
+    np.testing.assert_array_equal(_host(data.global_ids.cells), [7, 8])
+
+    # A hidden point (HIDDENPOINT) hides the second tetrahedron, whose corner it is.
+    d.variable("hidden", np.array([0, 0, 0, td.Ghosts.HIDDENPOINT, 0], np.uint8))
+    body["geometry"]["ghosts"] = "hidden"
+    body["geometry"]["global_ids"] = {"kind": "counting", "start": 10, "dtype": "int64"}
+    data = _read(body, d)[0]
+    np.testing.assert_array_equal(_host(data.ghosts.cells), [0, td.Ghosts.HIDDENCELL])
+    np.testing.assert_array_equal(_host(data.global_ids.points), np.arange(5) + 10)
+
+
 def _cube():
     """A 2 x 2 x 2 cube of hexahedra cut into blocks: four hexahedra, two hexahedra's
     tetrahedra, two hexahedra's wedges; its points, each block's rows, and the same

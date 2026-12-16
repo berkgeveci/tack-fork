@@ -23,7 +23,8 @@
   geometry of any order (its first values the points, a dof table per block);
   fields in `H1`, `L2` (one order or an order per cell; cell data as
   `Constant`), `points` and `cells`, with units; and `L2` fields at the
-  producer's own nodes (`basis: "nodal"`), read through `from_nodal`.
+  producer's own nodes (`basis: "nodal"`), read through `from_nodal`; ghost
+  marks and global ids of cells (a cell entry's) and of points (the geometry's).
 - `tack.interop.catalyst.FidesChannelReader`: the reader ParaView's Catalyst
   uses for a `fides_conduit` channel of the tack layout (or the
   `finite_element` prototype), found through the entry points
