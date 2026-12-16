@@ -174,6 +174,32 @@ def test_point_and_cell_ghosts_and_global_ids():
     np.testing.assert_array_equal(_host(data.global_ids.points), np.arange(5) + 10)
 
 
+def test_a_group_of_datasets_named_in_the_data():
+    """Fides' dataset groups: particle species named in the data, each one's
+    entry a template; the reader gives a dict by name of datasets without cells."""
+    d = _Data()
+    for name, n, k in (("electrons", 3, 1.0), ("ions", 2, 2.0)):
+        d.variable(f"{name}/position", np.full((n, 3), k))
+        d.variable(f"{name}/weight", np.arange(float(n)) + k)
+    d.node["fides/species"] = ["electrons", "ions"]
+    schema = {"run": {"data_sources": [{"name": "source", "type": "conduit"}], "datasets": [
+        {"name": "species", "names": {"attribute": "fides/species"}, "each": {"data_set": {
+            "geometry": {"space": H1, "values": "{dataset}/position"},
+            "cells": [],
+            "fields": [{"name": "weight", "space": {"family": "points"},
+                        "values": "{dataset}/weight"}]}}}]}}
+    try:
+        out = tf.Reader(json.dumps(schema), sources={"source": d.node}).read()
+    except RuntimeError as error:
+        if "array, a group" not in str(error) and "must be an array" not in str(error):
+            raise
+        pytest.skip("needs Fides with dataset groups")
+    assert list(out) == ["electrons", "ions"]
+    ions = out["ions"][0]                       # its one partition
+    assert ions.num_points == 2 and ions.num_cells == 0
+    np.testing.assert_array_equal(_host(ions.fields["weight"].values), [2.0, 3.0])
+
+
 def _cube():
     """A 2 x 2 x 2 cube of hexahedra cut into blocks: four hexahedra, two hexahedra's
     tetrahedra, two hexahedra's wedges; its points, each block's rows, and the same
