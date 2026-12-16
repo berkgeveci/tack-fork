@@ -35,7 +35,7 @@ Both stages share one conversion: the VTK reader converts through
 - **Fides' Python bindings** (`fides`, built from Fides' `python/`):
   `fides.Reader(data_model, input_type, stream_steps, params, comm)`, with
   `read_metadata`, `read(selections)` (steps, blocks, fields, groups, datasets),
-  `prepare_next_step`, `set_data_source_path` / `_node`, and `custom_types`.
+  `prepare_next_step`, and `set_data_source_path` / `_node`.
   `read` gives a `fides.Data`, whose `node` is the IR and whose
   `array(path)` / `materialize(path)` give NumPy arrays that keep the IR's
   buffers alive. Not on PyPI yet; prototype wheels exist (`fides-io`,
@@ -91,10 +91,9 @@ What is refused, with an error that names it:
 
 - **Custom types** (`fides/xgc`, `fides/gtc`, `fides/gx`, any name with a `/`),
   as the IR requires of a consumer that does not know one. They are found
-  before anything is read (`custom_types`).
-- **`cell_grid` partitions.** The finite-element model replaces them. Until it
-  does, such a file is read by VTK's reader and `vtk_to_dataset` (which reads a
-  `vtkCellGrid`).
+  in the partitions read.
+- **`cell_grid` partitions.** Fides no longer has cell grids; the
+  finite-element model replaces them.
 - **SOA fields** (`fields/[k]/components`), reserved by the IR and not written
   by anyone yet.
 - **A `nodal` basis given by its nodes**, until Tack resamples one into its own

@@ -184,9 +184,6 @@ class Reader:
     ------
     ImportError
         If Fides' Python bindings are not installed.
-    NotImplementedError
-        If the data model has custom types (``fides/xgc`` and the other fusion
-        types), which this module does not read.
     """
 
     def __init__(self, data_model, sources=None, params=None, world=None, streaming=False):
@@ -207,11 +204,6 @@ class Reader:
                 self._reader.set_data_source_node(name, source)
             else:
                 self._reader.set_data_source_path(name, os.fspath(source))
-        custom = list(self._reader.custom_types)
-        if custom:
-            raise NotImplementedError(
-                f"the data model has Fides' custom types {custom}, which tack.interop.fides "
-                "does not read (the fusion types are read by Viskores' importer alone)")
 
     @property
     def metadata(self):
