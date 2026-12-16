@@ -61,9 +61,10 @@ def to_dataset(ir, dtype=None):
 
     Returns
     -------
-    PartitionedDataSet or AMRDataSet or dict
+    PartitionedDataSet or AMRDataSet or OctreeDataSet or dict
         A ``PartitionedDataSet`` of the partitions of an IR of one unnamed item
-        (an ``AMRDataSet`` of its boxes when the item has an AMR ``hierarchy``);
+        (an ``AMRDataSet`` of its boxes when the item has an AMR ``hierarchy``,
+        an ``OctreeDataSet`` when its roots are refined into octrees);
         otherwise a ``dict`` of them by item name (``"item<i>"`` for an item
         without one).
 
@@ -106,10 +107,13 @@ def _convert(ir, dtype):
             key = name if name is not None else f"item{i}"
             if key in out:
                 key = f"{key}#{i}"
-            if item.has("hierarchy"):
-                from . import _tack_layout
+            from . import _tack_layout
 
+            if item.has("hierarchy"):
                 out[key] = _tack_layout.to_amr(item, dtype)       # an AMRDataSet
+                continue
+            if _tack_layout.is_octree(item):
+                out[key] = _tack_layout.to_octree(item, dtype)    # an OctreeDataSet
                 continue
             pieces = []
             for partition in item.children("partitions"):

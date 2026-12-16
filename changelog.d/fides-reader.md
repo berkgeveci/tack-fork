@@ -29,6 +29,8 @@
   image at its level's spacing, its fields views of its block's arrays (the
   interior copied where boxes have ghost layers, AMReX's blocked components
   joined into tuples).
+  An item of octree forests (a structured grid of roots `refined` into octrees)
+  is an `OctreeDataSet`, every partition's whole trees joined.
 - `tack.interop.catalyst.FidesChannelReader`: the reader ParaView's Catalyst
   uses for a `fides_conduit` channel of the tack layout (or the
   `finite_element` prototype), found through the entry points

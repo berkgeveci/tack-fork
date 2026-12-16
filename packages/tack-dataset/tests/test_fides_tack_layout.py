@@ -277,6 +277,36 @@ def test_amr_ghost_layers_are_left_out():
     np.testing.assert_array_equal(_host(box.fields["rho"].values), rho[1:5, 1:5].reshape(-1))
 
 
+def test_octree_forest():
+    """Fides' octree forests as a Tack OctreeDataSet: two root cells, tree 0 refined
+    once, tree 1 a hidden leaf; density one value a node."""
+    d = _Data()
+    d.variable("root_dims", np.array([3, 2, 2]))
+    d.variable("tree", np.array([0] * 9 + [1], np.int64))
+    d.variable("level", np.array([0] + [1] * 8 + [0], np.uint8))
+    d.variable("key", np.array([0, 0, 1, 2, 3, 4, 5, 6, 7, 0], np.uint64))
+    d.variable("mask", np.array([0] * 9 + [1], np.uint8))
+    d.variable("density", np.arange(10.0))
+    body = {
+        "geometry": {"space": H1, "values": {"kind": "uniform", "dims": "root_dims"}},
+        "cells": [{"shape": "hexahedron", "structured": {"dims": "root_dims"},
+                   "refined": {"kind": "octree", "tree": "tree", "level": "level",
+                               "key": "key"},
+                   "hidden": "mask"}],
+        "fields": [{"name": "density", "space": L2_0, "units": "g/cm^3",
+                    "values": "density"}],
+    }
+    try:
+        forest = _read(body, d)
+    except RuntimeError as error:
+        if "Unknown key" not in str(error) and "not one of" not in str(error):
+            raise
+        pytest.skip("needs Fides with octrees")
+    assert isinstance(forest, td.OctreeDataSet)
+    assert forest.num_nodes == 10
+    np.testing.assert_array_equal(_host(forest.fields["density"]), np.arange(10.0))
+
+
 def _cube():
     """A 2 x 2 x 2 cube of hexahedra cut into blocks: four hexahedra, two hexahedra's
     tetrahedra, two hexahedra's wedges; its points, each block's rows, and the same

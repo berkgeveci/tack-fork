@@ -210,6 +210,57 @@ def to_dataset(tree, dtype):
     return data
 
 
+def is_octree(item):
+    """Whether an IR item's partitions are octree forests (a structured entry of roots
+    ``refined`` into octrees)."""
+    parts = item.children("partitions")
+    if not parts or not parts[0].has("cells"):
+        return False
+    entries = parts[0].children("cells")
+    return len(entries) == 1 and entries[0].has("refined")
+
+
+def to_octree(item, dtype):
+    """An item of octree forests as one Tack ``OctreeDataSet``: the roots from the
+    first partition's lattice, every partition's nodes (whole trees) joined, and its
+    cell fields one value a node (copied where there are several partitions)."""
+    import tack.dataset as td
+
+    parts = item.children("partitions")
+    first = parts[0]
+    entry = first.children("cells")[0]
+    dims = [int(n) for n in np.asarray(entry.host("structured/dims")).reshape(-1)]
+    d = 2 if entry.string("shape") == "quad" else 3
+    lattice = first["geometry"]["values"]
+    if lattice.string("kind") != "uniform":
+        raise NotImplementedError("octree roots other than an image are not read")
+    origin = lattice.host("origin") if lattice.has("origin") else np.zeros(3)
+    spacing = lattice.host("spacing") if lattice.has("spacing") else np.ones(3)
+    roots = td.uniform_grid(dims[:d], origin=tuple(np.asarray(origin, float)[:d]),
+                            spacing=tuple(np.asarray(spacing, float)[:d]),
+                            dtype=dtype or tack.f64)
+
+    def joined(get):
+        pieces = [np.asarray(get(p)).reshape(-1) for p in parts]
+        return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
+
+    def node(p, key):
+        return p.children("cells")[0]["refined"].host(key)
+
+    tree, level, key = (joined(lambda p, k=k: node(p, k)) for k in ("tree", "level", "key"))
+    mask = (joined(lambda p: p.children("cells")[0].host("hidden"))
+            if entry.has("hidden") else None)
+    fields, units = {}, {}
+    for f, field in enumerate(first.children("fields")):
+        name = field.string("name")
+        values = [arrays.host(p.children("fields")[f].children("cell_blocks")[0], "values")
+                  for p in parts]
+        fields[name] = values[0] if len(values) == 1 else np.concatenate(values)
+        if field.string("units"):
+            units[name] = field.string("units")
+    return td.OctreeDataSet(roots, tree, level, key, fields, mask, units=units or None)
+
+
 def to_amr(item, dtype):
     """An item whose ``hierarchy`` is block-structured AMR as a Tack ``AMRDataSet``:
     each partition's boxes, a box a ``DataSet`` of an image, its fields views of its
