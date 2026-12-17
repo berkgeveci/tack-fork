@@ -1,0 +1,36 @@
+{
+ "device": "cpu",
+ "compact_build_s": 63.087527624797076,
+ "tents_build_s": 0.5540539589710534,
+ "bytes_per_node": {
+  "octree device arrays (tree, level, key, marks)": 21.0,
+  "octree host copies": 24.0,
+  "today's descent tables (number, table, roots)": 8.0,
+  "compact structure": 0.7053189199429022
+ },
+ "lookup_random_ms": {
+  "today": 153.56433298438787,
+  "compact": 56.06179102323949,
+  "same leaves": true
+ },
+ "lookup_grid_ms": {
+  "today": 22.31858391314745,
+  "compact": 9.972625179216266,
+  "same leaves": true
+ },
+ "average_up_ms": {
+  "today (td.average_up)": 147.621207870543,
+  "compact": 23.948000045493245,
+  "max rel diff": 2.377541221676438e-07
+ },
+ "neighbour_gradient_ms": {
+  "today (key decode + descents)": 965.8433750737458,
+  "compact, walking up": 4169.856749940664,
+  "compact, places top down (20 B/node while it runs)": 1382.207291899249,
+  "same as today": true
+ },
+ "reference_ms": {
+  "td.gradients (today's local fit)": 2272.9278749320656
+ },
+ "peak_GB": 21.644851684570312
+}

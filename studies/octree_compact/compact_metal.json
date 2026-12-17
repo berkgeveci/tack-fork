@@ -1,0 +1,36 @@
+{
+ "device": "metal",
+ "compact_build_s": 51.04012249992229,
+ "tents_build_s": 0.5905245828907937,
+ "bytes_per_node": {
+  "octree device arrays (tree, level, key, marks)": 21.0,
+  "octree host copies": 24.0,
+  "today's descent tables (number, table, roots)": 8.0,
+  "compact structure": 0.7053189199429022
+ },
+ "lookup_random_ms": {
+  "today": 57.87233402952552,
+  "compact": 4.846707917749882,
+  "same leaves": true
+ },
+ "lookup_grid_ms": {
+  "today": 3.9617919828742743,
+  "compact": 1.8764168489724398,
+  "same leaves": true
+ },
+ "average_up_ms": {
+  "today (td.average_up)": 34.9055000115186,
+  "compact": 7.457375060766935,
+  "max rel diff": 4.702039859694196e-07
+ },
+ "neighbour_gradient_ms": {
+  "today (key decode + descents)": 130.29362494125962,
+  "compact, walking up": 297.55791719071567,
+  "compact, places top down (20 B/node while it runs)": 229.56537501886487,
+  "same as today": true
+ },
+ "reference_ms": {
+  "td.gradients (today's local fit)": 448.7364999949932
+ },
+ "peak_GB": 16.626739501953125
+}
