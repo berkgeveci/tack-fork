@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) Kitware Inc.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""A compact octree for a study: VTK's implicit trees, laid out for parallel kernels.
+"""A compact octree for a study (32-bit node numbers: up to 2^31 nodes): VTK's implicit trees, laid out for parallel kernels.
 
 The forest's nodes are stored level by level: every tree's root, then every node of
 level 1, and so on; within a level by tree, then by key, so the children of a refined
@@ -40,7 +40,7 @@ def popcount(x):
     v = v - ((v >> tack.u32(1)) & tack.u32(0x55555555))
     v = (v & tack.u32(0x33333333)) + ((v >> tack.u32(2)) & tack.u32(0x33333333))
     v = (v + (v >> tack.u32(4))) & tack.u32(0x0F0F0F0F)
-    return tack.i64((v * tack.u32(0x01010101)) >> tack.u32(24))
+    return tack.i32((v * tack.u32(0x01010101)) >> tack.u32(24))
 
 
 @tack.device_class
@@ -82,8 +82,8 @@ class CompactForest:
             self.refined = tack.array(packed_r.astype(np.uint32), tack.u32)
             self.hidden = tack.array(packed_h.astype(np.uint32), tack.u32)
             self.rank = tack.array(rank.astype(np.uint32), tack.u32)
-            self.level_start = tack.array(level_start, tack.i64)
-            self.level_rank = tack.array(level_rank.astype(np.int64), tack.i64)
+            self.level_start = tack.array(level_start.astype(np.int32), tack.i32)
+            self.level_rank = tack.array(level_rank.astype(np.int32), tack.i32)
             self.roots = tack.array(roots, tack.i32)
             self.root_cell = tack.array(root_cell, tack.i32)
             self.values = tack.array(np.asarray(octree._field(field).numpy())[order]
@@ -113,7 +113,7 @@ class CompactForest:
     def rank_of(self, n):
         w = n >> 5
         below = (tack.u32(1) << tack.u32(n & 31)) - tack.u32(1)
-        return tack.i64(self.rank[w]) + popcount(self.refined[w] & below)
+        return tack.i32(self.rank[w]) + popcount(self.refined[w] & below)
 
     @tack.func
     def first_child(self, n, level):
@@ -136,12 +136,12 @@ class CompactForest:
         hi = (self.level_start[level] - 1) >> 5
         while lo < hi:
             mid = (lo + hi + 1) >> 1
-            if tack.i64(self.rank[mid]) <= r:
+            if tack.i32(self.rank[mid]) <= r:
                 lo = mid
             else:
                 hi = mid - 1
         word = self.refined[lo]
-        left = r - tack.i64(self.rank[lo])
+        left = r - tack.i32(self.rank[lo])
         bit = 0
         for b in range(32):
             if ((word >> tack.u32(b)) & tack.u32(1)) == tack.u32(1):
@@ -154,9 +154,9 @@ class CompactForest:
     def cell_of(self, n):
         """Node ``n``'s level, root cell and integer coordinates within its root."""
         level = self.level_of(n)
-        i = tack.i64(0)
-        j = tack.i64(0)
-        k = tack.i64(0)
+        i = tack.i32(0)
+        j = tack.i32(0)
+        k = tack.i32(0)
         m = n
         for step in range(level):
             here = level - step
@@ -165,12 +165,12 @@ class CompactForest:
             j = j | (((o >> 1) & 1) << step)
             k = k | (((o >> 2) & 1) << step)
             m = self.parent(m, here)
-        return level, tack.i64(self.root_cell[m]), i, j, k
+        return level, self.root_cell[m], i, j, k
 
     @tack.func
-    def leaf_at(self, p):
+    def locate(self, p):
         """The leaf holding ``p`` (-1 where no tree is), as ``OctreeTents.leaf_at``
-        finds it, and its level."""
+        finds it, its level, and ``p``'s place in it, 0 to 1 along each axis."""
         rx = (p[0] - self.ox) / self.sx
         ry = (p[1] - self.oy) / self.sy
         rz = (p[2] - self.oz) / self.sz
@@ -180,7 +180,7 @@ class CompactForest:
         fx = min(max(rx - tack.f32(ti), 0.0), 0.999999)
         fy = min(max(ry - tack.f32(tj), 0.0), 0.999999)
         fz = min(max(rz - tack.f32(tk), 0.0), 0.999999)
-        n = tack.i64(self.roots[ti + self.nx * (tj + self.ny * tk)])
+        n = self.roots[ti + self.nx * (tj + self.ny * tk)]
         depth = 0
         while n >= 0 and self.is_refined(n) == tack.u32(1):
             jx = 1 if fx >= 0.5 else 0
@@ -191,4 +191,23 @@ class CompactForest:
             fz = 2.0 * fz - tack.f32(jz)
             n = self.first_child(n, depth) + jx + 2 * jy + 4 * jz
             depth += 1
+        return n, depth, fx, fy, fz
+
+    @tack.func
+    def leaf_at(self, p):
+        """The leaf holding ``p`` (-1 where no tree is) and its level."""
+        n, depth, fx, fy, fz = self.locate(p)
         return n, depth
+
+    @tack.func
+    def node_down(self, root, i, j, k, depth):
+        """The node of level ``depth`` at integer place ``(i, j, k)`` in root cell
+        ``root``, or the leaf above it holding it (-1 where no tree is)."""
+        n = self.roots[root]
+        level = 0
+        while level < depth and n >= 0 and self.is_refined(n) == tack.u32(1):
+            b = depth - 1 - level
+            o = ((i >> b) & 1) + 2 * ((j >> b) & 1) + 4 * ((k >> b) & 1)
+            n = self.first_child(n, level) + o
+            level += 1
+        return n

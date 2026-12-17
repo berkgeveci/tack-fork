@@ -1,0 +1,64 @@
+{
+ "device": "cpu",
+ "nodes": 93582608,
+ "leaf": {
+  "made_s": {
+   "today": 1.0467275001574308,
+   "compact forest (host lexsort)": 50.686013374943286,
+   "compact renderer": 0.03535520797595382
+  },
+  "frame_ms_divide_3": {
+   "today": 726.4975409489125,
+   "compact": 674.2932910565287
+  },
+  "diff_divide_3": {
+   "same bits": true,
+   "max": 0.0,
+   "mean": 0.0
+  },
+  "frame_ms_divide_-1": {
+   "today": 748.5360000282526,
+   "compact": 698.0501250363886
+  },
+  "diff_divide_-1": {
+   "same bits": true,
+   "max": 0.0,
+   "mean": 0.0
+  },
+  "held_GB": {
+   "today renderer (beyond the octree)": 3.321923900395632,
+   "compact renderer (all of it, the field included)": 1.1793122328817844,
+   "the octree itself": 4.27062601223588
+  }
+ },
+ "corners": {
+  "made_s": {
+   "today": 3.175223333062604,
+   "compact forest (host lexsort)": 52.37284116609953,
+   "compact renderer": 1.9852672088891268
+  },
+  "frame_ms_divide_3": {
+   "today": 991.5452501736581,
+   "compact": 914.6779160946608
+  },
+  "diff_divide_3": {
+   "same bits": true,
+   "max": 0.0,
+   "mean": 0.0
+  },
+  "frame_ms_divide_-1": {
+   "today": 1180.9517501387745,
+   "compact": 923.8799579907209
+  },
+  "diff_divide_-1": {
+   "same bits": true,
+   "max": 0.0,
+   "mean": 0.0
+  },
+  "held_GB": {
+   "today renderer (beyond the octree)": 6.528344053775072,
+   "compact renderer (all of it, the field included)": 3.9682912565767765,
+   "the octree itself": 4.27062601223588
+  }
+ }
+}
