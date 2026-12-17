@@ -307,6 +307,48 @@ def test_octree_forest():
     np.testing.assert_array_equal(_host(forest.fields["density"]), np.arange(10.0))
 
 
+def test_polydata_entries_and_field_data():
+    """vtkPolyData's kinds as entries of cells of any size: a poly vertex of two points
+    (two vertices), a line, a triangle strip (two triangles) and a quad; a cell
+    field follows the cells the topology makes of them. Field data is left out, with
+    a warning."""
+    d = _Data()
+    d.variable("points", np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [2, 0, 0],
+                                   [2, 1, 0]], float))
+    d.variable("vo", np.array([0, 2], np.int64))
+    d.variable("vc", np.array([4, 5], np.int64))
+    d.variable("lo", np.array([0, 2], np.int64))
+    d.variable("lc", np.array([0, 4], np.int64))
+    d.variable("po", np.array([0, 4], np.int64))
+    d.variable("pc", np.array([0, 1, 2, 3], np.int64))
+    d.variable("so", np.array([0, 4], np.int64))
+    d.variable("sc", np.array([1, 4, 2, 5], np.int64))
+    d.variable("id", np.array([10.0, 20.0, 30.0, 40.0]))
+    d.variable("history", np.array([1.0, 2.0]))
+    body = {
+        "geometry": {"space": H1, "values": "points"},
+        "cells": [{"shape": "poly_vertex", "offsets": "vo", "connectivity": "vc"},
+                  {"shape": "polyline", "offsets": "lo", "connectivity": "lc"},
+                  {"shape": "polygon", "offsets": "po", "connectivity": "pc"},
+                  {"shape": "triangle_strip", "offsets": "so", "connectivity": "sc"}],
+        "fields": [{"name": "id", "space": L2_0, "values": "id"},
+                   {"name": "history", "space": {"family": "whole_dataset"},
+                    "values": "history"}],
+    }
+    try:
+        with pytest.warns(UserWarning, match="history"):
+            data = _read(body, d)[0]
+    except RuntimeError as error:
+        if "poly_vertex" not in str(error) and "Unknown" not in str(error):
+            raise
+        pytest.skip("needs Fides with polydata entries")
+    # 2 vertices, 1 line, 1 quad, 2 triangles.
+    assert data.num_cells == 6
+    np.testing.assert_array_equal(_host(data.fields["id"].values),
+                                  [10.0, 10.0, 20.0, 30.0, 40.0, 40.0])
+    assert "history" not in data.fields
+
+
 def _cube():
     """A 2 x 2 x 2 cube of hexahedra cut into blocks: four hexahedra, two hexahedra's
     tetrahedra, two hexahedra's wedges; its points, each block's rows, and the same

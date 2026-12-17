@@ -31,6 +31,10 @@
   joined into tuples).
   An item of octree forests (a structured grid of roots `refined` into octrees)
   is an `OctreeDataSet`, every partition's whole trees joined.
+- Fides now gives every data set in the tack layout's IR, the regular data model's
+  too: `tack.interop.fides` reads polydata as entries of cells of any size
+  (`poly_vertex`, `polyline`, `polygon`, `triangle_strip`) and leaves
+  whole-dataset fields out with a warning, as for the regular IR.
 - `tack.interop.catalyst.FidesChannelReader`: the reader ParaView's Catalyst
   uses for a `fides_conduit` channel of the tack layout (or the
   `finite_element` prototype), found through the entry points

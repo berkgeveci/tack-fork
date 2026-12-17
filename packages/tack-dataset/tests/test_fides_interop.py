@@ -427,6 +427,42 @@ def test_fides_ir_built_in_python():
 # -- Reader ------------------------------------------------------------------------------
 
 
+def _layout_uniform(p, dims, origin, spacing, start=(0, 0, 0)):
+    """An image block in the tack layout's IR, the one Fides' writer takes: the
+    partition's own origin (the whole grid's moved by ``start``) and a structured
+    entry."""
+    g = p["geometry"]
+    g["space/family"] = "H1"
+    g["space/order"] = np.int32(1)
+    v = g["values"]
+    v["kind"] = "uniform"
+    v["dtype"] = "float64"
+    v["num_tuples"] = np.int64(np.prod(dims))
+    v["num_components"] = np.int64(3)
+    v["dims"].set(np.array(dims, np.int64))
+    v["origin"].set(np.array(origin, np.float64) + np.array(start) * np.array(spacing))
+    v["spacing"].set(np.array(spacing, np.float64))
+    entry = p["cells"].append()
+    entry["shape"] = "hexahedron"
+    entry["structured/dims"].set(np.array(dims, np.int64))
+    entry["structured/start"].set(np.array(start, np.int64))
+
+
+def _layout_field(p, name, association, values):
+    """A point (H1 of order 1) or cell (L2 of order 0) field in the tack layout's IR."""
+    f = p["fields"].append()
+    f["name"] = name
+    if association == "points":
+        f["space/family"] = "H1"
+        f["space/order"] = np.int32(1)
+        f["values"].set(np.asarray(values).reshape(-1).copy())
+    else:
+        f["space/family"] = "L2"
+        f["space/order"] = np.int32(0)
+        f["cell_blocks"].append()["values"].set(np.asarray(values).reshape(-1).copy())
+    return f
+
+
 def _write(path, steps=2):
     """A BP file of two uniform blocks over ``steps`` steps, each with its time, a point
     field and a cell field; the arrays it was written from, by step and block."""
@@ -436,11 +472,11 @@ def _write(path, steps=2):
         node, keep = conduit.Node(), []
         for block in range(2):
             p = _partition(node)
-            _uniform(p, (4, 3, 2), (0, 0, 0), (0.5, 1, 2), start=(3 * block, 0, 0))
+            _layout_uniform(p, (4, 3, 2), (0, 0, 0), (0.5, 1, 2), start=(3 * block, 0, 0))
             keep.append((np.arange(24, dtype=np.float64) + 100 * block + 1000 * step,
                          np.arange(6, dtype=np.float32) + step))
-            _field(p, "temperature", "points", keep[-1][0])
-            _field(p, "pressure", "cells", keep[-1][1])
+            _layout_field(p, "temperature", "points", keep[-1][0])
+            _layout_field(p, "pressure", "cells", keep[-1][1])
         writer.begin_step()
         writer.set_current_time(0.25 * step)
         writer.write(node)

@@ -65,13 +65,59 @@ def _shape(name, what):
     return getattr(shapes, _SHAPES[name])
 
 
+#: vtkPolyData's kinds of cells (cells of any size, with offsets), by entry shape.
+_POLYDATA = {"poly_vertex": "verts", "polyline": "lines", "polygon": "polys",
+             "triangle_strip": "strips"}
+
+
+class _PolyDataKinds:
+    """Polydata entries as the regular IR's ``cell_set`` of kinds, for ``_polydata``."""
+
+    def __init__(self, entries):
+        self._kinds = {_POLYDATA[e.string("shape")]: e for e in entries}
+        self.owner = entries[0].owner
+
+    def has(self, kind):
+        return kind in self._kinds
+
+    def __getitem__(self, kind):
+        return self._kinds[kind]
+
+
+def _reindexed(values, source):
+    """Cell values of the entries' cells as the topology's: ``values`` where they are
+    the same cells (``source`` ``None``), else picked by ``source`` (copied)."""
+    if source is None or values is None:
+        return values
+    host = np.asarray(tack.arrays.to_host(tack.arrays.materialize(values)))
+    picked = np.ascontiguousarray(host[source])
+    scalar = scalar_type(picked.dtype)
+    return tack.array(picked, scalar if picked.ndim == 1 else tack.vec(picked.shape[1], scalar))
+
+
 def _topology(entries, num_points):
-    """The cells as a Tack topology, and each entry's ``(first cell, count)``."""
+    """The cells as a Tack topology, each entry's ``(first cell, count)``, and for
+    polydata the entries' cell each cell of the topology comes from (``None`` where
+    they are the same cells): its strips are triangles, its poly vertices vertices."""
     from tack.dataset import UnstructuredTopology
     from tack.dataset.dataset import grid_topology
 
+    from . import _regular
+
+    entries = [e for e in entries
+               if e.string("shape") is not None or _entry_cells(e) > 0]
     if not entries:
-        return UnstructuredTopology([], [0], [], num_points=num_points), []
+        return UnstructuredTopology([], [0], [], num_points=num_points), [], None
+    if any(e.string("shape") in _POLYDATA for e in entries):
+        if not all(e.string("shape") in _POLYDATA for e in entries):
+            raise NotImplementedError("polydata's kinds of cells beside cells of other shapes")
+        cells, first = [], 0
+        for e in entries:
+            n = max(int(np.asarray(e.host("offsets")).size) - 1, 0)
+            cells.append((first, n))
+            first += n
+        topology, source = _regular._polydata(_PolyDataKinds(entries), num_points)
+        return topology, cells, source
     kinds = ["structured" if e.has("structured") else
              "mixed" if e.string("shape") == "mixed" else "blocks" for e in entries]
     if ("structured" in kinds or "mixed" in kinds) and len(entries) > 1:
@@ -81,10 +127,10 @@ def _topology(entries, num_points):
         dims = [int(d) for d in np.asarray(entries[0].value("structured/dims")).reshape(-1)]
         start = [int(s) for s in np.asarray(entries[0].value("structured/start")).reshape(-1)]
         topology = grid_topology(dims, offset=start)
-        return topology, [(0, topology.num_cells)]
+        return topology, [(0, topology.num_cells)], None
     if kinds[0] == "mixed":
         topology = _mixed(entries[0], num_points)
-        return topology, [(0, topology.num_cells)]
+        return topology, [(0, topology.num_cells)], None
     rows, cells, first = [], [], 0
     for i, entry in enumerate(entries):
         shape = _shape(entry.string("shape"), f"cells/{i}")
@@ -94,7 +140,13 @@ def _topology(entries, num_points):
         rows.append((shape, ids))
         cells.append((first, count))
         first += count
-    return UnstructuredTopology.from_cell_blocks(rows, num_points=num_points), cells
+    return UnstructuredTopology.from_cell_blocks(rows, num_points=num_points), cells, None
+
+
+def _entry_cells(entry):
+    """How many cells an entry without a shape has (its connectivity's values): such an
+    entry is a partition's without cells."""
+    return int(np.asarray(entry.host("connectivity")).size) if entry.has("connectivity") else 0
 
 
 def _mixed(entry, num_points):
@@ -137,19 +189,20 @@ def _mixed(entry, num_points):
                                 num_points=num_points, id_dtype=scalar_type(ids))
 
 
-def _per_cell(entries, cells, key):
+def _per_cell(entries, cells, key, source=None):
     """One array over every cell from the entries' ``key`` (absent: zeros), or ``None``
     where no entry has one: an entry's own array where there is one entry, else
-    gathered (copied)."""
+    gathered (copied); picked by ``source`` for polydata's cells."""
     if not any(e.has(key) for e in entries):
         return None
     if len(entries) == 1:
-        return arrays.array(entries[0], key)
+        return _reindexed(arrays.array(entries[0], key), source)
     parts = [np.asarray(arrays.host(e, key)).reshape(-1) if e.has(key) else None
              for e in entries]
     kind = next(p.dtype for p in parts if p is not None)
-    return tack.array(np.concatenate([p if p is not None else np.zeros(n, kind)
-                                      for p, (_, n) in zip(parts, cells, strict=True)]))
+    return _reindexed(tack.array(np.concatenate([p if p is not None else np.zeros(n, kind)
+                                                 for p, (_, n) in zip(parts, cells,
+                                                                      strict=True)])), source)
 
 
 def _per_point(geometry, key, kind):
@@ -165,8 +218,9 @@ def _per_point(geometry, key, kind):
     return arrays.host(geometry, key)
 
 
-def to_dataset(tree, dtype):
-    """One partition of the tack layout as a Tack ``DataSet``."""
+def to_dataset(tree, dtype, left_out=None):
+    """One partition of the tack layout as a Tack ``DataSet``. Whole-dataset fields
+    (VTK's field data) are left out, their names added to ``left_out``."""
     from tack.dataset import DataSet
     from tack.dataset.ghosts import Ghosts, hidden_by_points
     from tack.dataset.global_ids import GlobalIds
@@ -186,15 +240,16 @@ def to_dataset(tree, dtype):
         values = geometry.host("values")
         positions = shared(values[: int(n)], geometry.owner, dtype)
     num_points = tack.arrays.size_of(positions)
-    entries = tree.children("cells")
-    topology, cells = _topology(entries, num_points)
+    entries = [e for e in tree.children("cells")
+               if e.string("shape") is not None or _entry_cells(e) > 0]
+    topology, cells, source = _topology(entries, num_points)
     data = DataSet(topology, positions, dtype=dtype or tack.arrays.dtype_of(positions))
 
-    ghosts = _per_cell(entries, cells, "ghosts")
+    ghosts = _per_cell(entries, cells, "ghosts", source)
     point_ghosts = _per_point(geometry, "ghosts", tack.u8)
     if ghosts is not None or point_ghosts is not None:
         data.ghosts = hidden_by_points(topology, Ghosts(cells=ghosts, points=point_ghosts))
-    ids = _per_cell(entries, cells, "global_ids")
+    ids = _per_cell(entries, cells, "global_ids", source)
     point_ids = _per_point(geometry, "global_ids", tack.i64)
     if ids is not None or point_ids is not None:
         data.global_ids = GlobalIds(cells=ids, points=point_ids)
@@ -202,8 +257,12 @@ def to_dataset(tree, dtype):
         data.geometry = _field(data, geometry, cells, dtype, "the geometry")
     for field in tree.children("fields"):
         name = field.string("name")
-        data.fields[name] = _field(data, field, cells, dtype, repr(name))
-    shapes_ = [None if e.has("structured") or e.string("shape") == "mixed"
+        if field.string("space/family") == "whole_dataset":
+            if left_out is not None:
+                left_out.append(name)
+            continue
+        data.fields[name] = _field(data, field, cells, dtype, repr(name), source)
+    shapes_ = [None if e.has("structured") or e.string("shape") in ("mixed", *_POLYDATA)
                else _shape(e.string("shape"), f"cells/{i}") for i, e in enumerate(entries)]
     for s in tree.children("sets"):
         data.sets[s.string("name")] = _set(data, s, cells, shapes_)
@@ -392,8 +451,9 @@ def _set(data, s, cells, shapes_):
     return Set.from_sides(data, ids, np.concatenate(sides) if sides else np.zeros(0, np.int64))
 
 
-def _field(data, field, cells, dtype, what):
-    """One IR field (or the geometry) as a Tack ``Field`` of ``data``."""
+def _field(data, field, cells, dtype, what, source=None):
+    """One IR field (or the geometry) as a Tack ``Field`` of ``data``; cell values picked
+    by ``source`` for polydata's cells."""
     import tack.dataset as td
     from tack.dataset._cell_blocks import cell_block_values
 
@@ -405,6 +465,8 @@ def _field(data, field, cells, dtype, what):
         raise NotImplementedError(f"{what}: dof-table rows in "
                                   f"{field.string('space/node_order')!r} node order")
     blocks = field.children("cell_blocks")
+    if blocks and len(blocks) > len(cells) and not any(n for _, n in cells):
+        blocks = []                                 # a partition without cells
     if blocks and len(blocks) != len(cells):
         raise ValueError(f"{what}: {len(blocks)} entries of values for {len(cells)} entries "
                          "of cells")
@@ -421,7 +483,8 @@ def _field(data, field, cells, dtype, what):
                 raise ValueError(f"{what}: an entry of {n} cells without its {key}")
         if not parts:
             return tack.empty((0,), dtype or tack.f64, device="cpu")
-        return cell_block_values(parts, where) if len(parts) > 1 else parts[0]
+        return _reindexed(cell_block_values(parts, where) if len(parts) > 1 else parts[0],
+                          source)
 
     def orders():
         return np.concatenate([np.asarray(arrays.host(b, "orders")).reshape(-1)
