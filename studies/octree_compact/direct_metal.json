@@ -1,0 +1,50 @@
+{
+ "leaf": {
+  "today ms": 144.56183393485844,
+  "compact sampled ms": 78.47674982622266,
+  "compact direct ms": 61.27087492495775,
+  "compact sampled vs today": {
+   "max": 0.0,
+   "mean": 0.0,
+   "alpha mean": 0.16030384600162506
+  },
+  "compact direct vs today": {
+   "max": 0.019182540476322174,
+   "mean": 0.00011646549683064222,
+   "alpha mean": 0.16006925702095032
+  },
+  "today alpha mean": 0.16030384600162506
+ },
+ "corners": {
+  "today ms": 237.6557078678161,
+  "compact sampled ms": 114.88300003111362,
+  "compact direct ms": 136.47862477228045,
+  "compact sampled vs today": {
+   "max": 4.172325134277344e-07,
+   "mean": 8.224556591329701e-10,
+   "alpha mean": 0.16031403839588165
+  },
+  "compact direct vs today": {
+   "max": 0.0034317970275878906,
+   "mean": 0.00010818024748004973,
+   "alpha mean": 0.16006553173065186
+  },
+  "today alpha mean": 0.16031403839588165
+ },
+ "coded": {
+  "today ms": 230.05004203878343,
+  "compact sampled ms": 112.47983295470476,
+  "compact direct ms": 132.1229999884963,
+  "compact sampled vs today": {
+   "max": 0.0019233226776123047,
+   "mean": 5.6238095567096025e-06,
+   "alpha mean": 0.1603277176618576
+  },
+  "compact direct vs today": {
+   "max": 0.0034293830394744873,
+   "mean": 0.00010568254947429523,
+   "alpha mean": 0.16007906198501587
+  },
+  "today alpha mean": 0.16031403839588165
+ }
+}
