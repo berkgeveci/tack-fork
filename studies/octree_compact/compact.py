@@ -211,3 +211,26 @@ class CompactForest:
             n = self.first_child(n, level) + o
             level += 1
         return n
+
+    @tack.func
+    def node_at(self, level, i, j, k):
+        """The node of ``level`` at that level's lattice cell ``(i, j, k)`` (over the
+        whole root grid), or -1 where a coarser leaf holds the cell or no tree is: as
+        ``OctreeTents.node_at``."""
+        n = tack.i32(-1)
+        ti = i >> level
+        tj = j >> level
+        tk = k >> level
+        if i >= 0 and j >= 0 and k >= 0 and ti < self.nx and tj < self.ny and tk < self.nz:
+            n = self.roots[ti + self.nx * (tj + self.ny * tk)]
+            d = level
+            here = 0
+            while n >= 0 and d > 0:
+                if self.is_refined(n) == tack.u32(0):
+                    n = tack.i32(-1)
+                else:
+                    d -= 1
+                    n = self.first_child(n, here) + ((i >> d) & 1) + 2 * ((j >> d) & 1) + \
+                        4 * ((k >> d) & 1)
+                    here += 1
+        return n

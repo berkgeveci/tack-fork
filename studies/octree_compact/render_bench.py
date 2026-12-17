@@ -91,7 +91,7 @@ def check():
     size = (320, 200)
     for dims, depth, seed in [((5, 4, 4), 5, 7), ((9, 9, 9), 7, 3)]:
         octree = random_octree(dims, depth, seed)
-        for mode in ("leaf", "corners", "coded"):
+        for mode in ("leaf", "corners", "coded", "tents"):
             today, compact, _ = pair(octree, "phi", mode)
             view = view_of(today.bounds, size)
             lo, hi = today.range
@@ -114,7 +114,7 @@ def dwi():
     base = held(octree)
     size = (1920, 1080)
     results = {"device": device, "nodes": octree.num_nodes}
-    for mode in ("leaf", "corners", "coded"):
+    for mode in (sys.argv[3].split(",") if len(sys.argv) > 3 else ("leaf", "corners", "coded", "tents")):
         t = time.perf_counter()
         today = OctreeRenderer(octree, "tev", "corners" if mode == "coded" else mode)
         tack.sync()

@@ -1,0 +1,34 @@
+{
+ "device": "cpu",
+ "nodes": 93582608,
+ "tents": {
+  "made_s": {
+   "today": 1.0139547500293702,
+   "compact forest (host lexsort)": 48.681563041871414,
+   "compact renderer": 0.11098395800217986
+  },
+  "frame_ms_divide_3": {
+   "today": 2209.899000125006,
+   "compact": 3157.7225408982486
+  },
+  "diff_divide_3": {
+   "same bits": true,
+   "max": 0.0,
+   "mean": 0.0
+  },
+  "frame_ms_divide_-1": {
+   "today": 2505.644334014505,
+   "compact": 2874.8066250700504
+  },
+  "diff_divide_-1": {
+   "same bits": true,
+   "max": 0.0,
+   "mean": 0.0
+  },
+  "held_GB": {
+   "today renderer (beyond the octree)": 3.321923900395632,
+   "compact renderer (all of it, the field included)": 0.482067484408617,
+   "the octree itself": 4.27062601223588
+  }
+ }
+}
