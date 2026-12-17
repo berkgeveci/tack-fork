@@ -3,13 +3,13 @@
  "nodes": 93582608,
  "leaf": {
   "made_s": {
-   "today": 1.1800753748975694,
-   "compact forest (host lexsort)": 49.652247042162344,
-   "compact renderer": 0.17837116704322398
+   "today": 0.9488957501016557,
+   "compact forest (host lexsort)": 50.407289625145495,
+   "compact renderer": 0.18119570799171925
   },
   "frame_ms_divide_3": {
-   "today": 163.41770812869072,
-   "compact": 100.51412507891655
+   "today": 153.1095840036869,
+   "compact": 91.44016704522073
   },
   "diff_divide_3": {
    "same bits": true,
@@ -17,8 +17,8 @@
    "mean": 0.0
   },
   "frame_ms_divide_-1": {
-   "today": 147.08700007759035,
-   "compact": 91.59795800223947
+   "today": 152.259583119303,
+   "compact": 85.80708387307823
   },
   "diff_divide_-1": {
    "same bits": true,
@@ -27,37 +27,67 @@
   },
   "held_GB": {
    "today renderer (beyond the octree)": 3.321923900395632,
-   "compact renderer (all of it, the field included)": 1.1793122328817844,
+   "compact renderer (all of it, the field included)": 1.1793122477829456,
    "the octree itself": 4.27062601223588
   }
  },
  "corners": {
   "made_s": {
-   "today": 2.7051342921331525,
-   "compact forest (host lexsort)": 51.72717387508601,
-   "compact renderer": 3.1437972909770906
+   "today": 2.0118855831678957,
+   "compact forest (host lexsort)": 55.71839970792644,
+   "compact renderer": 2.814496250124648
   },
   "frame_ms_divide_3": {
-   "today": 241.47987505421042,
-   "compact": 118.49929206073284
+   "today": 219.08670803532004,
+   "compact": 123.26695816591382
   },
   "diff_divide_3": {
-   "same bits": true,
-   "max": 0.0,
-   "mean": 0.0
+   "same bits": false,
+   "max": 4.172325134277344e-07,
+   "mean": 8.224556591329701e-10
   },
   "frame_ms_divide_-1": {
-   "today": 234.3228340614587,
-   "compact": 122.68041702918708
+   "today": 213.99070788174868,
+   "compact": 126.7232911195606
   },
   "diff_divide_-1": {
-   "same bits": true,
-   "max": 0.0,
-   "mean": 0.0
+   "same bits": false,
+   "max": 4.172325134277344e-07,
+   "mean": 8.224556591329701e-10
   },
   "held_GB": {
    "today renderer (beyond the octree)": 6.528344053775072,
-   "compact renderer (all of it, the field included)": 3.9682912565767765,
+   "compact renderer (all of it, the field included)": 3.9682912714779377,
+   "the octree itself": 4.27062601223588
+  }
+ },
+ "coded": {
+  "made_s": {
+   "today": 3.710551166906953,
+   "compact forest (host lexsort)": 53.59461870789528,
+   "compact renderer": 3.1917342920787632
+  },
+  "frame_ms_divide_3": {
+   "today": 222.7920419536531,
+   "compact": 114.23595785163343
+  },
+  "diff_divide_3": {
+   "same bits": false,
+   "max": 0.0019233226776123047,
+   "mean": 5.6238095567096025e-06
+  },
+  "frame_ms_divide_-1": {
+   "today": 219.7232919279486,
+   "compact": 139.2200831323862
+  },
+  "diff_divide_-1": {
+   "same bits": false,
+   "max": 0.0019233226776123047,
+   "mean": 5.6238095567096025e-06
+  },
+  "held_GB": {
+   "today renderer (beyond the octree)": 6.528344053775072,
+   "compact renderer (all of it, the field included)": 2.5738017596304417,
    "the octree itself": 4.27062601223588
   }
  }

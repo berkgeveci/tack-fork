@@ -74,10 +74,10 @@ def view_of(bounds, size):
 
 
 def pair(octree, field, mode):
-    today = OctreeRenderer(octree, field, mode)
+    today = OctreeRenderer(octree, field, "corners" if mode == "coded" else mode)
     forest = CompactForest(octree, field)
     corners = None
-    if mode == "corners":
+    if mode in ("corners", "coded"):
         c = corner_values(octree, field).numpy().reshape(-1, 8)[forest.order]
         corners = tack.array(np.ascontiguousarray(c).reshape(-1), tack.f32)
     compact = CompactRenderer(forest, mode, corners, value_range=today.range)
@@ -91,7 +91,7 @@ def check():
     size = (320, 200)
     for dims, depth, seed in [((5, 4, 4), 5, 7), ((9, 9, 9), 7, 3)]:
         octree = random_octree(dims, depth, seed)
-        for mode in ("leaf", "corners"):
+        for mode in ("leaf", "corners", "coded"):
             today, compact, _ = pair(octree, "phi", mode)
             view = view_of(today.bounds, size)
             lo, hi = today.range
@@ -114,9 +114,9 @@ def dwi():
     base = held(octree)
     size = (1920, 1080)
     results = {"device": device, "nodes": octree.num_nodes}
-    for mode in ("leaf", "corners"):
+    for mode in ("leaf", "corners", "coded"):
         t = time.perf_counter()
-        today = OctreeRenderer(octree, "tev", mode)
+        today = OctreeRenderer(octree, "tev", "corners" if mode == "coded" else mode)
         tack.sync()
         made_today = time.perf_counter() - t
         t = time.perf_counter()
@@ -124,12 +124,12 @@ def dwi():
         t_forest = time.perf_counter() - t
         corners = None
         t = time.perf_counter()
-        if mode == "corners":
+        if mode in ("corners", "coded"):
             c = today.sampler.corners.numpy().reshape(-1, 8)[forest.order]
             corners = tack.array(np.ascontiguousarray(c).reshape(-1), tack.f32)
             del c
-        compact = CompactRenderer(forest, mode, corners, value_range=today.range)
         forest.order = None                 # the checks' map to today's order, not the renderer's
+        compact = CompactRenderer(forest, mode, corners, value_range=today.range)
         tack.sync()
         made_compact = time.perf_counter() - t
         view = view_of(today.bounds, size)

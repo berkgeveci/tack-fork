@@ -7,6 +7,7 @@ reconstructions, and macrocells whose ranges come from one bottom-up sweep (its
 per-node ranges dropped once the macrocells have them)."""
 
 import copy
+from math import floor
 
 import numpy as np
 
@@ -16,11 +17,24 @@ from tack.rendering._renderer import VolumeRenderer
 
 @tack.device_class
 class CompactSampler:
-    def __init__(self, forest, corners, mode):
+    def __init__(self, forest, corners, mode, codes=None, qlo=0.0, qstep=1.0):
         self.forest = forest
         self.corners = corners
-        self.mode = mode                            # 0 leaf value, 1 corners
+        self.mode = mode                    # 0 leaf value, 1 corners, 2 corners as codes
         self.coarse = float(min(forest.sx, forest.sy, forest.sz))
+        self.codes = codes if codes is not None else tack.zeros((8,), tack.u16)
+        self.qlo = float(qlo)
+        self.qstep = float(qstep)
+
+    @tack.func
+    def corner(self, c):
+        """Corner value ``c`` (a node's eight from ``8 * n``), as f32 or decoded."""
+        v = 0.0
+        if self.mode == 2:
+            v = self.qlo + tack.f32(tack.i32(self.codes[c])) * self.qstep
+        else:
+            v = self.corners[c]
+        return v
 
     @tack.func
     def sample(self, p, first, stop, hint):
@@ -35,10 +49,10 @@ class CompactSampler:
                     value = self.forest.values[n]
                 else:
                     c = n * 8
-                    v00 = self.corners[c] * (1.0 - fx) + self.corners[c + 1] * fx
-                    v10 = self.corners[c + 2] * (1.0 - fx) + self.corners[c + 3] * fx
-                    v01 = self.corners[c + 4] * (1.0 - fx) + self.corners[c + 5] * fx
-                    v11 = self.corners[c + 6] * (1.0 - fx) + self.corners[c + 7] * fx
+                    v00 = self.corner(c) * (1.0 - fx) + self.corner(c + 1) * fx
+                    v10 = self.corner(c + 2) * (1.0 - fx) + self.corner(c + 3) * fx
+                    v01 = self.corner(c + 4) * (1.0 - fx) + self.corner(c + 5) * fx
+                    v11 = self.corner(c + 6) * (1.0 - fx) + self.corner(c + 7) * fx
                     value = (v00 * (1.0 - fy) + v10 * fy) * (1.0 - fz) + \
                         (v01 * (1.0 - fy) + v11 * fy) * fz
         return value, size, valid, hint
@@ -63,10 +77,18 @@ def _ranges_level(sampler, level, first, count, lows, highs):
                 hi = lo
             else:
                 for o in range(8):
-                    lo = min(lo, sampler.corners[n * 8 + o])
-                    hi = max(hi, sampler.corners[n * 8 + o])
+                    lo = min(lo, sampler.corner(n * 8 + o))
+                    hi = max(hi, sampler.corner(n * 8 + o))
         lows[n] = lo
         highs[n] = hi
+
+
+@tack.kernel
+def _encode(corners, lo, step, codes):
+    # Each corner value as its nearest of 65,536 steps over the value range.
+    for c in range(corners.shape[0]):
+        q = floor((corners[c] - lo) / step + 0.5)
+        codes[c] = tack.u16(min(max(int(q), 0), 65535))
 
 
 @tack.kernel
@@ -95,9 +117,22 @@ class CompactRenderer(VolumeRenderer):
     def __init__(self, forest, mode="leaf", corners=None, macrocells=64, value_range=None):
         local = copy.copy(forest)
         local.ox, local.oy, local.oz = 0.0, 0.0, 0.0
+        if value_range is None:
+            v = forest.values.numpy()
+            visible = ~_bits(forest.refined, forest.num_nodes) & ~_bits(forest.hidden, forest.num_nodes)
+            v = v[visible & np.isfinite(v)]
+            value_range = (float(v.min()), float(v.max()))
+        codes, qlo, qstep = None, 0.0, 1.0
+        if mode == "coded":
+            # Corner values are means of leaves' values: within the value range.
+            qlo, qstep = value_range[0], max(value_range[1] - value_range[0], 1e-30) / 65535.0
+            codes = tack.empty((len(corners),), tack.u16)
+            _encode(corners, qlo, qstep, codes)
+            corners = None
         if corners is None:
             corners = tack.zeros((8,), tack.f32)
-        sampler = CompactSampler(local, corners, {"leaf": 0, "corners": 1}[mode])
+        sampler = CompactSampler(local, corners, {"leaf": 0, "corners": 1, "coded": 2}[mode],
+                                 codes, qlo, qstep)
         n = forest.num_nodes
         starts = forest.level_start.numpy()
         finest = forest.nlevels - 1
@@ -118,11 +153,6 @@ class CompactRenderer(VolumeRenderer):
         side = (forest.sx, forest.sy, forest.sz)
         bounds = tuple(v for a in range(3) for v in (corner[a], corner[a] + side[a] * (nx, ny, nz)[a]))
         grid = {"origin": (0.0, 0.0, 0.0), "size": tuple(s / (1 << depth) for s in side), "dims": dims}
-        if value_range is None:
-            v = forest.values.numpy()
-            visible = ~_bits(forest.refined, n) & ~_bits(forest.hidden, n)
-            v = v[visible & np.isfinite(v)]
-            value_range = (float(v.min()), float(v.max()))
         VolumeRenderer.__init__(self, sampler, bounds, sampler.coarse / (1 << finest), grid,
                                 macro_lo, macro_hi, None, None, value_range, forest.values.device,
                                 corner, bounds)
