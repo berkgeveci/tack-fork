@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Reading a finite-element basis · Tack</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#152d34;background:#f6f8f7;font:1.08rem/1.6 system-ui}main{max-width:49rem;padding:3rem clamp(1rem,4vw,3rem);margin:auto}h1,h2{font-family:Georgia,serif;line-height:1.12}h1{font-size:clamp(2.5rem,7vw,4.6rem);margin:.4em 0}h2{margin:1.7em 0 .4em}section{background:#e0f0eb;padding:1.4rem;border-radius:.6rem}section h2{margin:0}label,output{display:block}input{width:min(100%,24rem);accent-color:#176d61}output{font:1.2rem/1.6 ui-monospace,monospace}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:.45em;text-align:left;border-bottom:1px solid #acbdba}a{color:#005e55}
+pre{padding:1rem;background:#e9efed;border-radius:.4rem;overflow:auto;line-height:1.55;font-size:.94rem}code{font-family:ui-monospace,monospace}.scroll{overflow-x:auto}caption{text-align:left;font-weight:600}th{vertical-align:bottom}
+</style>
+<main><p>Tack / Finite elements</p><h1>Reading a basis from data</h1><p>Can one evaluator handle both a Raviart–Thomas field and a Nédélec field? In this two-cell experiment, Tack read each element’s basis as a matrix and matched Basix within 5.33 × 10⁻¹⁵.</p>
+<section><h2>Try a two-function basis</h2><p>Start with the polynomials 1 and x. A matrix with rows [1, −1] and [0, 1] turns them into the basis functions 1 − x and x. Give those functions field coefficients 2 and 6, then move the sample point.</p>
+<label for="sample">Reference coordinate x</label><input type="range" id="sample" min="0" max="1" value="0.25" step="0.01"><output for="sample" id="value">2 × 0.75 + 6 × 0.25 = 3.00</output></section>
+<h2>What the reader needs to know about C</h2>
+<p>In Jørgen Dokken’s proposal, a writer describes an element by expanding its basis functions in a standard polynomial set on a reference cell. A reader implements that polynomial set once. The matrix <i>C</i> specifies which linear combinations form this particular element. In the Tack experiment, Basix supplies <code>element.coefficient_matrix</code> as an ordinary float64 array. The kernel receives its entries at run time.</p>
+<p>Consider the actual degree-2 quadrilateral. Its reference coordinates are (r, s) in the unit square. Define z = 2t − 1 and the normalized shifted Legendre polynomials L₀(t) = 1, L₁(t) = √3 z, and L₂(t) = √5 (3z² − 1)/2. The nine scalar modes are p₃ᵢ₊ⱼ(r,s) = Lᵢ(r)Lⱼ(s) for i, j = 0, 1, 2.</p>
+<p>Each vector basis function needs two expansions in those nine modes. Both tested elements have twelve basis functions, so C has twelve rows and eighteen columns. Column order is part of the contract. For example, zero-based column 14 multiplies L₁(r)L₂(s) in the second vector component.</p>
+<pre aria-label="Vector basis expansion">C.shape = (12, 18)
+φₐ,x(r,s) = Σₘ C[a, m]     pₘ(r,s)
+φₐ,y(r,s) = Σₘ C[a, 9 + m] pₘ(r,s)    (m = 0…8)</pre>
+<h2>From shared degrees of freedom to a physical vector</h2>
+<p><strong>Gather and orient.</strong> The DOLFINx function stores one array of global degrees of freedom. A cell’s connectivity selects twelve entries into a vector g. The two test cells traverse their shared edge in opposite reference directions. For example, reversing the direction of a tangential line integral reverses its sign. Higher-order edge moments can transform differently, so the reader applies a matrix.</p>
+<pre aria-label="Coefficient orientation">g[a] = field[connectivity[cell, a]]
+u = transforms[code[cell]] @ g</pre>
+<p>The producer composes the edge transformations supplied by Basix for each observed cell permutation. If the oriented basis is Tφ, then gᵀ(Tφ) = (Tᵀg)ᵀφ. This fixes the convention used here. The table stores Tᵀ and acts on coefficients. Tack sees an integer lookup index. For simplicity this experiment stores one dense 12 × 12 matrix per observed whole-cell orientation. The proposed per-entity layout would encode the same edge operations more compactly.</p>
+<p><strong>Evaluate and map.</strong> The reference vector is v̂ = Σₐ uₐ φₐ(r,s). Let F map the four reference corners onto the physical quadrilateral by bilinear interpolation, with Jacobian J = ∂F/∂(r,s). The shared kernel selects the physical map using the element’s map type.</p>
+<pre aria-label="Piola maps">Raviart–Thomas, H(div)     v = J v̂ / det(J)
+Nédélec, H(curl)           v = J⁻ᵀ v̂</pre>
+<p>The first map preserves normal flux and the second preserves tangential circulation. On these warped cells J varies with the sample location, even when every cell uses the same reference points.</p>
+<h2>Where the matrix multiplication goes</h2>
+<p><strong>Arbitrary reference points.</strong> Tack first computes h = Cᵀu once per cell. At each sample it evaluates nine polynomial products and takes two length-nine dot products with the two halves of h. A field update requires a fresh contraction. Passing C as an array lets the same kernel accept either element’s matrix.</p>
+<p><strong>A repeated reference pattern.</strong> For points shared by both cells, Basix tabulates the nine scalar modes and NumPy contracts them with C once, producing a table of shape (1,024 points, 12 basis functions, 2 components). Tack sums the twelve oriented coefficients against this table at each point and applies the physical map. The table can survive a field update. At float64 it occupies 192 KiB per element and sampling pattern, compared with 144 bytes of contracted coefficients per cell in the arbitrary-point path.</p>
+<h2>Accuracy and warm CPU timings</h2>
+<p>Each case used two non-affine quadrilaterals, random global coefficients (seed 129), and 1,024 interior samples per cell. For arbitrary probes each cell received different reference coordinates. For fixed sampling both received the same sequence.</p>
+<div class="scroll"><table><caption>Maximum absolute component error and time per 2,048-point batch</caption><thead><tr><th>Element</th><th>Samples</th><th>Basix</th><th>DOLFINx</th><th>CPU time</th></tr></thead><tbody>
+<tr><td>RT2</td><td>Arbitrary</td><td>5.33e−15</td><td>2.29e−12</td><td>21 µs</td></tr>
+<tr><td>RT2</td><td>Fixed</td><td>3.55e−15</td><td>2.26e−12</td><td>25 µs</td></tr>
+<tr><td>Nédélec2</td><td>Arbitrary</td><td>5.33e−15</td><td>3.00e−12</td><td>23 µs</td></tr>
+<tr><td>Nédélec2</td><td>Fixed</td><td>5.33e−15</td><td>2.97e−12</td><td>23 µs</td></tr></tbody></table></div>
+<p>Basix independently tabulated the vector basis and applied its physical map at the original reference coordinates, using Tack’s oriented coefficients. The end-to-end check used DOLFINx <code>Function.eval</code> on the original global field at physical points and supplied cell IDs. That path also recovers reference coordinates from the bilinear geometry. Bypassing orientation raised the maximum error above 0.01 in all four cases.</p>
+<p>Each timing is the median of eleven warm kernel calls including synchronization. It covers vector evaluation and the pointwise Piola map with known cell IDs and reference coordinates. Compilation, orientation, coefficient contraction or table construction, physical-to-reference inversion, and cell search are outside the timed region.</p>
+<h2>What this tells us about vtkCellGrid</h2>
+<p>The experiment establishes that, for these two elements, the evaluator can share compiled code across different basis matrices and recover physical-space values from raw degrees of freedom. A VTKHDF representation would need to specify the reference cell, polynomial ordering and normalization, component packing, map type, and direction of the orientation transform. An opaque orientation code is sufficient once the writer and reader agree on how its matrix acts.</p>
+<p>The current evaluator specializes the polynomial loop to degree two on quadrilaterals. Its two-cell timing leaves open the cost of setup on large meshes with few samples per cell, and the benefit of JIT compilation over an equivalent compiled C++ evaluator. VTKHDF serialization, GPU shaders, tensor-valued elements, and factored coefficient matrices are further implementation questions.</p>
+<h2>Run the experiment</h2>
+<p><a href="quad.py" download>Download the complete Python prototype</a>. The recorded run used the Tack CPU backend and DOLFINx/Basix 0.11.0. With those packages, mpi4py, and NumPy installed, run <code>python quad.py</code>. It checks both references and the orientation control before reporting timing for each case.</p>
+<p><a href="https://discourse.vtk.org/t/data-defined-finite-element-bases-in-vtkcellgrid-vtkhdf/16658">Read the original VTK proposal and discussion</a></p></main>
+<script>
+const sample = document.getElementById('sample');
+sample.addEventListener('input', () => {
+  const x = sample.valueAsNumber;
+  document.getElementById('value').value = '2 × ' + (1-x).toFixed(2) + ' + 6 × ' + x.toFixed(2) + ' = ' + (2+4*x).toFixed(2);
+});
+</script></html>
