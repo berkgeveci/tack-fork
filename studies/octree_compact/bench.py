@@ -6,6 +6,7 @@ nodes): memory, leaf lookup, a level sweep (average_up) and a neighbour-heavy ke
 (each leaf's gradient by central differences across its six faces).
 Usage: bench.py DEVICE"""
 
+import os
 import json
 import resource
 import sys
@@ -17,9 +18,9 @@ from compact import CompactForest
 import tack
 import tack.dataset as td
 from tack.dataset.octree import _unkey
-from tack.rendering._octree import REFINED, OctreeTents
+from tack.rendering._octree import OctreeTents
 
-S = "/Users/berk.geveci/Work/tack/octree-bench"
+S = os.environ.get("OCTREE_BENCH", os.path.expanduser("~/octree-bench"))
 device = sys.argv[1] if len(sys.argv) > 1 else "cpu"
 tack.set_default_device(device)
 GB = 2.0 ** 30

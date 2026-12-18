@@ -5,6 +5,7 @@
 and on Deep Water Impact step 15159 (``dwi``) the time a frame and what each holds.
 Usage: render_bench.py DEVICE check|dwi"""
 
+import os
 import json
 import sys
 import time
@@ -105,7 +106,7 @@ def check():
 def dwi():
     import tack.dataset as td
 
-    S = "/Users/berk.geveci/Work/tack/octree-bench"
+    S = os.environ.get("OCTREE_BENCH", os.path.expanduser("~/octree-bench"))
     o = np.load(f"{S}/o15159.npz")
     roots = td.rectilinear_grid(o["ax"], o["ay"], o["az"], dtype=tack.f32)
     octree = td.OctreeDataSet(roots, o["tree"], o["level"].astype(np.int64), o["key"],

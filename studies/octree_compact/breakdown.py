@@ -5,6 +5,7 @@
 each reconstruction: the forest (the octree itself), the sampler's values, the empty
 space grid, and what the march keeps."""
 
+import os
 import sys
 
 import numpy as np
@@ -43,7 +44,7 @@ def walk(obj, path, out, seen, depth=0):
         walk(vars(obj), path, out, seen, depth + 1)
 
 
-S = "/Users/berk.geveci/Work/tack/octree-bench"
+S = os.environ.get("OCTREE_BENCH", os.path.expanduser("~/octree-bench"))
 o = np.load(f"{S}/o15159.npz")
 roots = td.rectilinear_grid(o["ax"], o["ay"], o["az"], dtype=tack.f32)
 octree = td.OctreeDataSet(roots, o["tree"], o["level"].astype(np.int64), o["key"],

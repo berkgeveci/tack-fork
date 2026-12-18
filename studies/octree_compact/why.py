@@ -4,9 +4,7 @@
 """Why the compact neighbour gradient is slower on Metal: the six face lookups alone,
 from centres made once (the same points for both layouts), in each layout's node order
 and in the other's; and the full kernels launched once versus a level a launch."""
-import sys
 
-import numpy as np
 from bench import best, load
 
 import tack
@@ -15,7 +13,6 @@ import tack
 @tack.kernel
 def centres(tents, tree, level, key, values, out, half):
     # Today's layout: each node's centre and half side (a leaf; refined nodes get 0).
-    from_key = 0
     for n in range(level.shape[0]):
         c = tack.vec3(0.0)
         h = tack.vec3(0.0)

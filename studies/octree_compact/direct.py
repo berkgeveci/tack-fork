@@ -10,6 +10,7 @@ of its side, one walk a leaf.
 
 Usage: direct.py DEVICE"""
 
+import os
 import sys
 import time
 
@@ -129,7 +130,7 @@ def main():
     import tack.dataset as td
 
     tack.set_default_device(sys.argv[1] if len(sys.argv) > 1 else "cpu")
-    S = "/Users/berk.geveci/Work/tack/octree-bench"
+    S = os.environ.get("OCTREE_BENCH", os.path.expanduser("~/octree-bench"))
     o = np.load(f"{S}/o15159.npz")
     roots = td.rectilinear_grid(o["ax"], o["ay"], o["az"], dtype=tack.f32)
     octree = td.OctreeDataSet(roots, o["tree"], o["level"].astype(np.int64), o["key"],

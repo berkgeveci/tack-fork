@@ -3,10 +3,7 @@
 
 """bench.py's neighbour kernel by places, split: building the places top down, and the
 gradient a level a launch (the level a scalar, no per-node level array)."""
-import sys
-import time
 
-import numpy as np
 from bench import _centre, _new_gradient, best, load, places_down
 
 import tack
