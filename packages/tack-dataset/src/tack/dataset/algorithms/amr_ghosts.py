@@ -2106,10 +2106,19 @@ def _average_level(amr, groups, level, how, values, dtype, onto=None):
     for g in blocks.local:
         device = blocks.device(g)
         table = _tables(amr, groups, extents, g)
-        places, ids = groups.boxes(g, level + 1)
-        fine_values = _boxes_of([values[i] for i in places], ids, nfine, device, dtype)[0]
-        weighing = None if points else _weighing(how, groups, g, level + 1, nfine, device,
-                                                 dtype)
+        store = getattr(groups, "store", None)
+        if store is not None:           # PROTOTYPE: a table's level, one stretch
+            base = (groups.point_base if how == "points" else groups.cell_base)[level + 1]
+            with device:
+                fine_values = _InOne(values, tack.array(base, tack.i64))
+                volume = float(np.prod(store.spacing[level + 1][:d]))
+                weighing = None if points else _Sum() if how == "sum" else _Average(
+                    _PerBox(tack.full((max(nfine, 1),), volume, scalar)), _same)
+        else:
+            places, ids = groups.boxes(g, level + 1)
+            fine_values = _boxes_of([values[i] for i in places], ids, nfine, device, dtype)[0]
+            weighing = None if points else _weighing(how, groups, g, level + 1, nfine, device,
+                                                     dtype)
         state[g] = (table, fine_values, weighing)
         sent = np.flatnonzero((of_fine == g) & (of_coarse != g))
         if not len(sent):
@@ -2151,7 +2160,8 @@ def _average_level(amr, groups, level, how, values, dtype, onto=None):
         at[staged_pairs] = _staged_at(staged_pairs, of_fine, pairs)[0]
         rows = _pair_rows(mine, pairs, at[mine])
         row_starts = _row_starts(rows, len(mine), points)
-        coarse_places, coarse_ids = groups.boxes(g, level)
+        store = getattr(groups, "store", None)
+        coarse_places, coarse_ids = groups.boxes(g, level) if store is None else (None, None)
         with device:
             got = [received[g][source] for source in sorted(received.get(g, {}))]
             names = ("values", "measures") if how == "average" else ("values",)
@@ -2163,8 +2173,12 @@ def _average_level(amr, groups, level, how, values, dtype, onto=None):
             starts_d = tack.array(row_starts, tack.i64)
             coarse = table(level)
             fine = table(level + 1)
-            parts = [values[i] for i in coarse_places]
-            out, joined = _boxes_of(parts, coarse_ids, ncoarse, device, dtype)
+            if store is not None:
+                base = (groups.point_base if how == "points" else groups.cell_base)[level]
+                out, joined = _InOne(values, tack.array(base, tack.i64)), True
+            else:
+                parts = [values[i] for i in coarse_places]
+                out, joined = _boxes_of(parts, coarse_ids, ncoarse, device, dtype)
             if joined:
                 launches = [(out, 0, int(row_starts[-1]))]
             else:           # a launch a coarse box, writing its own array

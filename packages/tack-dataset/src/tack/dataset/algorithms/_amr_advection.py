@@ -385,7 +385,7 @@ def _as_halo(marks):
 def _owners(amr):
     """Each box's rank, in the hierarchy's global order (each level's, rank by rank),
     and this rank's boxes' global ids."""
-    counts = amr.world._allgather([len(list(level)) for level in amr.levels])
+    counts = amr.world._allgather([len(level) for level in amr.levels])
     owner, mine, start = [], [], 0
     for level in range(amr.num_levels):
         for rank, part in enumerate(counts):

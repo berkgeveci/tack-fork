@@ -729,6 +729,11 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False,
     if refined and level is None:
         raise ValueError("refined takes one level's boxes (level=): over every level, "
                          "the finer levels' cells would count each region again")
+    from tack.dataset._box_store import store_of
+
+    store = store_of(amr)
+    if store is not None and level is None and not refined and not level_field:
+        return _of_store(amr, store, field_keys(fields))
     first = level not in amr.__dict__.get("_box_set_parts", {})
     parts = _parts(amr, level)
     boxes = [box for lv, box in amr if level is None or lv == level]
@@ -764,6 +769,39 @@ def box_set(amr, fields=None, level=None, level_field=False, refined=False,
         parts = (*parts[:5], schemas[0])
         fields = None
     return _local_box_set(amr, boxes, parts, fields, level, level_field, refined)
+
+
+def _of_store(amr, store, fields):
+    """PROTOTYPE: the box set of a table: its arrays as they are."""
+    from tack.dataset.dataset import DataSet, Field
+    from tack.dataset.ghosts import Ghosts
+    from tack.dataset.spaces import H1, Constant
+
+    with store.device:
+        kept = amr.__dict__.get("_store_parts")
+        if kept is None:
+            topology = BoxSetTopology(store.span, store.d, store.device)
+            starts, rows = store.starts["points"], store.rows()
+            shift = _bucket_shift(starts)
+            topology.box_levels = store.level_of
+            topology.box_lo = store.every[:, 0].copy()
+            np_type = store.dtype.numpy_dtype
+            positions = _BoxSetPoints(
+                tack.array(starts, tack.i64),
+                tack.array(rows[:, 0:3].reshape(-1).astype(np_type), store.dtype),
+                tack.array(rows[:, 3:6].reshape(-1).astype(np_type), store.dtype),
+                tack.array(rows[:, 6:9].reshape(-1).astype(np.int64), tack.i64),
+                tack.array(_buckets(starts, shift), tack.i64), shift, store.dtype)
+            positions._box_cells = topology.box_cells
+            positions._positive_spacing = arrays._revision(positions.spacing)
+            kept = amr._store_parts = (topology, positions)
+        data = DataSet(*kept, dtype=store.dtype)
+        for name, on, whole, unit in store.fields:
+            if fields is None or name in fields:
+                data.fields[name] = Field(Constant(data) if on == "cells" else H1(data),
+                                          whole, unit)
+        data.ghosts = Ghosts(cells=store.marks["cells"], points=store.marks["points"])
+    return data
 
 
 def _local_box_set(amr, boxes, layout, fields, level, level_field, refined):

@@ -565,9 +565,11 @@ def _agreed(amr, compute):
     that raised its own, the others one of its kind and message), so no rank leaves
     the others waiting in an exchange; in situ, a hang is worse than an error.
     ``ValueError`` where no rank has boxes."""
+    from tack.dataset._box_store import store_of
     from tack.dataset.partitioned import agree
 
-    boxes = list(amr)
+    # PROTOTYPE: a table's boxes are alike, so its first answers for all.
+    boxes = [(0, amr.levels[0][0])] if store_of(amr) is not None else list(amr)
     answers = agree(amr.world, lambda: ("ok", compute(boxes)) if boxes else None)
     answer = next((a for a in answers if a is not None), None)
     if answer is None:
@@ -731,10 +733,19 @@ def dual_mesh(amr, names, crossing=None):
 
     if amr.dimension != 3:
         raise NotImplementedError("the dual mesh of a hierarchy is 3D")
+    from tack.dataset._box_store import store_of
+
     world = amr.world
-    boxes = list(amr)
-    rows = _image_rows([box for _, box in boxes]) if boxes else np.zeros((0, 9))
-    known = _agreed(amr, _described(names, rows))
+    store = store_of(amr)
+    if store is not None:               # PROTOTYPE: read off the table, one box made
+        boxes = [(0, amr.levels[0][0])]
+        rows = store.rows()
+        known = _described(names, rows)(boxes)
+        wholes = {name: whole for name, _, whole, _ in store.fields}
+    else:
+        boxes = list(amr)
+        rows = _image_rows([box for _, box in boxes]) if boxes else np.zeros((0, 9))
+        known = _agreed(amr, _described(names, rows))
     dtype = known["dtype"]
     if world.size > 1:
         frames = [f for f in world._allgather(
@@ -749,7 +760,8 @@ def dual_mesh(amr, names, crossing=None):
         scale[level] = scale[level + 1] * np.asarray(amr.ratios[level], np.int64)
     # Every rank's boxes in the hierarchy's order (each level's, rank by rank): their
     # images, gathered, and ranks.
-    level_of = np.asarray([level for level, _ in boxes], np.int64)
+    level_of = (store.level_of if store is not None else
+                np.asarray([level for level, _ in boxes], np.int64))
     parts = [[rows[level_of == level] for level in range(nlevels)]]
     if world.size > 1:
         parts = world._allgather(parts[0])
@@ -785,13 +797,16 @@ def dual_mesh(amr, names, crossing=None):
     def own_of(name, key):
         # This rank's boxes' values of field ``name`` (``key`` in each box), read
         # where they are.
+        if store is not None:
+            return wholes[name]
         return _in_place([box.fields[key].values for _, box in boxes], own_starts,
                          known["fields"][name][0])
 
     with device:
         table = box_table(amr, device)
         snap = _Snap(table, slot_start, scale, nlevels, idt)
-        marks = _slots(_in_place([box.ghosts.cells for _, box in boxes], own_starts, tack.u8),
+        marks = _slots(store.marks["cells"] if store is not None else
+                       _in_place([box.ghosts.cells for _, box in boxes], own_starts, tack.u8),
                        _in_place(halo_marks, halo_starts, tack.u8), n_own, tack.u8)
         row_box, row_local, nrows = _rows(mine, extent, idt)
         width = int(extent[mine, 0].max()) if len(mine) else 1
@@ -837,7 +852,8 @@ def dual_mesh(amr, names, crossing=None):
             m = n
             fields = {}
             for name, key in names:
-                own = [arrays.materialize(box.fields[key].values) for _, box in boxes]
+                own = ([wholes[name]] if store is not None else
+                       [arrays.materialize(box.fields[key].values) for _, box in boxes])
                 own = [arrays._joined(own)] if own else []
                 halo = halo_values.get(name, [])
                 fields[name] = (tack.empty((0,), known["fields"][name][0])
